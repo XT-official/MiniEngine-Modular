@@ -44,15 +44,15 @@
 #define MAX_PARTICLES    2048
 #define MAX_RINGS        32         /* 冲击波 / 水波光环数量上限 */
 #define MAX_FLOATS       48         /* 飘字（伤害数字、击杀加分）上限 */
-#define MAX_WALLS        280
+#define MAX_WALLS        460         /* 4.4：地图再放大，树和石头也更多 */
 #define MAX_WRECKS       24
-#define MAX_TUFT         900
+#define MAX_TUFT         1500
 #define FIXED_DT         (1.0f / 60.0f)
 #define MAX_STEPS_PER_FRAME 5
 #define MAX_PLAYERS      2          /* 双人模式：最多 2 个玩家 */
 #define VEHICLE_COUNT    8          /* 轻、中、重、狙、步战车、BMPT、CM25、防空车 */
 #define PLANE_COUNT      6          /* 6 架二战 40 年代可操控飞机 */
-#define LEVEL_SCALE      1.45f      /* 地图放大倍数：2600x1800 → 3770x2610 */
+#define LEVEL_SCALE      1.90f      /* 4.4 地图再放大：2600x1800 → 4940x3420（4.2/4.3 是 1.45 倍） */
 #define MAX_AIR_ENEMIES  3          /* 空战模式场上最多敌机 */
 #define MAX_SUPPORT_FOES 2          /* 坦克对局里叫支援时最多来 2 架敌机拦截 */
 #define MAX_PATROL_PLANES 2         /* 陆战里固定在天上巡逻的敌方飞机 NPC 数量（很少主动攻击） */
@@ -613,6 +613,13 @@ struct Entity {
     float     rocketCd;      /* 火箭弹冷却（飞机用） */
     int       aiState;       /* 敌机 AI 状态：0 巡逻/追击  1 脱离/攻击航线 */
     float     auxCd;         /* 敌机 AI 计时（脱离时间 / 下次攻击倒计时） */
+    /* ---- 4.4：物理 / CM25 制导导弹 ---- */
+    int       missile;       /* 1 = CM25 有线制导反坦克导弹（会拐弯追准星 / 追玩家） */
+    float     turnRate;      /* 导弹每秒最多能拐多少弧度 */
+    float     thrust;        /* 导弹发动机推力（px/s^2） */
+    float     maxSpeed;      /* 导弹油门全开的最高速度 */
+    int       mpid;          /* 导弹是谁打的（玩家编号，用来读他的准星） */
+    float     odo;           /* 履带里程：驱动履带齿、负重轮转动动画 */
 
     /* ---- 模块化损伤 ---- */
     float     modHp[MOD_COUNT];      /* 每个模块的剩余耐久 */
@@ -1346,7 +1353,7 @@ static void build_world(void)
 
     /* 树：小方块做碰撞（树干），画的时候画一大团树冠（地图放大后树也按比例多铺一些） */
     {
-        int nTrees = (int)(g_level->treeCount * 1.35f);
+        int nTrees = (int)(g_level->treeCount * 1.80f);
         for (i = 0; i < nTrees && g_wallCount < MAX_WALLS; i++) {
         float x = rng_f(70.0f, g_level->worldW - 70.0f);
         float y = rng_f(70.0f, g_level->worldH - 70.0f);
@@ -1367,7 +1374,7 @@ static void build_world(void)
 
     /* 石头 */
     {
-        int nRocks = (int)(g_level->rockCount * 1.25f);
+        int nRocks = (int)(g_level->rockCount * 1.70f);
         for (i = 0; i < nRocks && g_wallCount < MAX_WALLS; i++) {
         float x = rng_f(70.0f, g_level->worldW - 70.0f);
         float y = rng_f(70.0f, g_level->worldH - 70.0f);
@@ -1420,29 +1427,29 @@ typedef struct {
 } TankSpec;
 
 static const TankSpec g_specs[VEHICLE_COUNT] = {
-    /* 0 轻型 LIGHT：跑最快、皮最薄、炮小而快，喜欢贴上来绕圈 */
-    { "LIGHT",    75.0f, 21.0f, 255.0f, 190.0f, 380.0f, 1.1f, 470.0f,  7.0f,  60,
+    /* 0 轻型 LIGHT：跑最快、皮最薄、炮小而快，喜欢贴上来绕圈（4.4 全武器伤害上调约 25%） */
+    { "LIGHT",    75.0f, 21.0f, 255.0f, 190.0f, 380.0f, 1.1f, 470.0f,  9.0f,  60,
       RGB32(128, 200, 96), RGB32(40, 84, 48) },
     /* 1 中型 MEDIUM：什么都是中等，AI 主力 */
-    { "MEDIUM",  140.0f, 26.0f, 175.0f, 320.0f, 470.0f, 1.9f, 560.0f, 13.0f, 100,
+    { "MEDIUM",  140.0f, 26.0f, 175.0f, 320.0f, 470.0f, 1.9f, 560.0f, 17.0f, 100,
       RGB32(206, 158, 76), RGB32(110, 74, 28) },
     /* 2 重型 HEAVY：慢得像推土机，装甲最厚，一炮很疼，直线平推 */
-    { "HEAVY",   260.0f, 34.0f, 100.0f, 250.0f, 440.0f, 3.1f, 500.0f, 25.0f, 170,
+    { "HEAVY",   260.0f, 34.0f, 100.0f, 250.0f, 440.0f, 3.1f, 500.0f, 33.0f, 170,
       RGB32(158, 164, 180), RGB32(64, 70, 86) },
     /* 3 狙击 SNIPER：血最少，射程最远，弹速极快，喜欢远远吊着打 */
-    { "SNIPER",   70.0f, 23.0f, 138.0f, 580.0f, 850.0f, 3.5f, 980.0f, 32.0f, 150,
+    { "SNIPER",   70.0f, 23.0f, 138.0f, 580.0f, 850.0f, 3.5f, 980.0f, 42.0f, 150,
       RGB32(214, 96, 168), RGB32(96, 28, 74) },
     /* 4 步战车 IFV：小口径机炮连发，跑得快，单发伤害低，靠泼子弹吃饭 */
-    { "IFV",      95.0f, 24.0f, 215.0f, 260.0f, 420.0f, 0.35f, 820.0f,  5.0f, 120,
+    { "IFV",      95.0f, 24.0f, 215.0f, 260.0f, 420.0f, 0.35f, 820.0f,  7.0f, 120,
       RGB32(196, 112, 70), RGB32(88, 46, 26) },
     /* 5 BMPT 终结者：坦克支援战车，双联 30mm 机炮 + 4 发反坦克导弹，皮厚、射速快 */
-    { "BMPT",    210.0f, 31.0f, 130.0f, 300.0f, 470.0f, 0.24f, 840.0f,  9.0f, 230,
+    { "BMPT",    210.0f, 31.0f, 130.0f, 300.0f, 470.0f, 0.24f, 840.0f, 12.0f, 230,
       RGB32(96, 118, 82), RGB32(42, 54, 38) },
-    /* 6 CM25：M113 底盘的陶式反坦克导弹车，跑得一般，一发很疼但装填慢 */
-    { "CM25",    110.0f, 25.0f, 155.0f, 560.0f, 800.0f, 3.0f, 540.0f, 36.0f, 200,
+    /* 6 CM25：M113 底盘的陶式反坦克导弹车。4.4：导弹飞得更慢（215）但能被准星牵着拐弯，威力 68（敌人用） */
+    { "CM25",    110.0f, 25.0f, 155.0f, 560.0f, 800.0f, 3.6f, 215.0f, 68.0f, 200,
       RGB32(132, 140, 98), RGB32(62, 68, 44) },
     /* 7 防空车 SPAA：双联高炮，打坦克很刮痧，打飞机伤害翻好几倍 */
-    { "SPAA",     95.0f, 23.0f, 195.0f, 430.0f, 620.0f, 0.30f, 980.0f,  4.0f, 160,
+    { "SPAA",     95.0f, 23.0f, 195.0f, 430.0f, 620.0f, 0.30f, 980.0f,  5.5f, 160,
       RGB32(112, 128, 136), RGB32(48, 58, 68) },
 };
 
@@ -1477,22 +1484,22 @@ typedef struct {
 } PlayerSpec;
 
 static const PlayerSpec g_playerSpecs[VEHICLE_COUNT] = {
-    /* 0 轻型：血少，跑得飞快，速射小炮 */
-    { 110.0f, 255.0f,  10.0f, 0.45f,  760.0f },
-    /* 1 中型：均衡型，和 3.0 的玩家手感最接近（默认） */
-    { 200.0f, 190.0f,  20.0f, 0.35f,  900.0f },
+    /* 0 轻型：血少，跑得飞快，速射小炮（4.4 全武器伤害 +25%~30%） */
+    { 110.0f, 255.0f,  13.0f, 0.45f,  760.0f },
+    /* 1 中型：均衡型（默认） */
+    { 200.0f, 190.0f,  26.0f, 0.35f,  900.0f },
     /* 2 重型：血最厚，慢，单发很疼 */
-    { 340.0f, 110.0f,  38.0f, 0.90f,  720.0f },
-    /* 3 狙击：脆皮，弹速极快，一炮半条命 */
-    { 120.0f, 150.0f,  55.0f, 1.40f, 1200.0f },
+    { 340.0f, 110.0f,  50.0f, 0.90f,  720.0f },
+    /* 3 狙击：脆皮，弹速极快，一炮大半条命 */
+    { 120.0f, 150.0f,  72.0f, 1.40f, 1200.0f },
     /* 4 步战车 IFV：按住开火键机炮连发，单发伤害低，射速极快 */
-    { 150.0f, 230.0f,   8.0f, 0.14f,  860.0f },
+    { 150.0f, 230.0f,  10.0f, 0.14f,  860.0f },
     /* 5 BMPT：血厚，双联机炮连发，单发比 IFV 疼不少 */
-    { 320.0f, 150.0f,  14.0f, 0.16f,  900.0f },
-    /* 6 CM25：陶式导弹，飞得慢，一发重创，装填慢 */
-    { 130.0f, 165.0f,  85.0f, 2.00f,  560.0f },
+    { 320.0f, 150.0f,  18.0f, 0.16f,  900.0f },
+    /* 6 CM25：陶式导弹——飞得慢（230）但能用准星牵着拐弯，威力 165 一发毁车，装填 2.6 秒 */
+    { 130.0f, 165.0f, 165.0f, 2.60f,  230.0f },
     /* 7 防空车 SPAA：射速极快的高炮，打坦克刮痧，打飞机很疼 */
-    { 140.0f, 235.0f,   6.0f, 0.10f, 1050.0f },
+    { 140.0f, 235.0f,   8.0f, 0.10f, 1050.0f },
 };
 
 #define PLAYER_SPEC     1       /* 单人默认：中型 */
@@ -1500,6 +1507,11 @@ static const PlayerSpec g_playerSpecs[VEHICLE_COUNT] = {
 #define BMPT_SPEC       5
 #define CM25_SPEC       6
 #define SPAA_SPEC       7
+/* 4.4 CM25 制导导弹：飞得慢、能拐弯（玩家用准星牵着走，敌人追玩家），威力巨大 */
+#define MSL_TURN_PLAYER  2.30f     /* 玩家导弹每秒最多转 2.3 弧度（约 132°/s） */
+#define MSL_TURN_ENEMY   1.30f     /* 敌人导弹拐得慢，能躲、能绕建筑甩掉 */
+#define MSL_THRUST_PLAYER 150.0f
+#define MSL_THRUST_ENEMY   90.0f
 
 /* ---- 6 架可操控的二战飞机（约 1940 年代） ---- */
 typedef struct {
@@ -1525,24 +1537,24 @@ typedef struct {
  * 转弯半径 = 速度/转向 = 55~105 像素 —— 原来 190 像素的半径会让两架飞机
  * 你追我赶绕同一个圈死锁，谁也咬不到谁的尾巴（上一版空战“没法正常打”的原因）。 */
 static const PlaneSpec g_planes[PLANE_COUNT] = {
-    /* 0 喷火 Spitfire（英国 1940）：均衡狗斗机 */
-    { "SPITFIRE", 1940, 130.0f, 235.0f, 3.3f, 0.10f, 5.0f, 880.0f, 22.0f, 0.35f, 100,
-      RGB32(126, 144, 88), RGB32(52, 66, 38), 110.0f, 55.0f, 2 },
+    /* 0 喷火 Spitfire（英国 1940）：均衡狗斗机（4.4 机炮/炸弹/火箭伤害全部上调约 25%） */
+    { "SPITFIRE", 1940, 130.0f, 235.0f, 3.3f, 0.10f, 6.5f, 880.0f, 22.0f, 0.35f, 100,
+      RGB32(126, 144, 88), RGB32(52, 66, 38), 135.0f, 70.0f, 2 },
     /* 1 Bf 109（德国 1937/39）：速度快、机炮狠 */
-    { "Bf109",    1939, 120.0f, 255.0f, 3.0f, 0.09f, 6.0f, 920.0f, 21.0f, 0.40f, 110,
-      RGB32(152, 158, 142), RGB32(72, 76, 68), 105.0f, 50.0f, 2 },
+    { "Bf109",    1939, 120.0f, 255.0f, 3.0f, 0.09f, 7.5f, 920.0f, 21.0f, 0.40f, 110,
+      RGB32(152, 158, 142), RGB32(72, 76, 68), 130.0f, 65.0f, 2 },
     /* 2 零式 Zero（日本 1940）：极灵活、皮薄 */
-    { "ZERO",     1940,  95.0f, 215.0f, 3.8f, 0.10f, 4.0f, 860.0f, 20.0f, 0.30f,  90,
-      RGB32(214, 206, 166), RGB32(122, 44, 32),  95.0f, 45.0f, 2 },
+    { "ZERO",     1940,  95.0f, 215.0f, 3.8f, 0.10f, 5.0f, 860.0f, 20.0f, 0.30f,  90,
+      RGB32(214, 206, 166), RGB32(122, 44, 32),  120.0f, 60.0f, 2 },
     /* 3 P-51 野马（美国 1942）：最快、火力猛 */
-    { "P-51",     1942, 140.0f, 275.0f, 2.9f, 0.08f, 6.0f, 960.0f, 22.0f, 0.45f, 130,
-      RGB32(196, 200, 206), RGB32(170, 52, 40), 130.0f, 60.0f, 4 },
+    { "P-51",     1942, 140.0f, 275.0f, 2.9f, 0.08f, 7.5f, 960.0f, 22.0f, 0.45f, 130,
+      RGB32(196, 200, 206), RGB32(170, 52, 40), 165.0f, 75.0f, 4 },
     /* 4 伊尔-2 IL-2（苏联 1941）：装甲最厚、慢，但打地面超疼（支援首选，炸弹火箭最多） */
-    { "IL-2",     1941, 220.0f, 185.0f, 2.5f, 0.12f, 7.0f, 820.0f, 24.0f, 1.30f, 140,
-      RGB32(84, 104, 70), RGB32(40, 52, 34), 160.0f, 85.0f, 4 },
+    { "IL-2",     1941, 220.0f, 185.0f, 2.5f, 0.12f, 9.0f, 820.0f, 24.0f, 1.30f, 140,
+      RGB32(84, 104, 70), RGB32(40, 52, 34), 200.0f, 105.0f, 4 },
     /* 5 F4U 海盗（美国 1940 首飞）：高速重战机 */
-    { "F4U",      1940, 150.0f, 290.0f, 2.7f, 0.085f, 6.0f, 940.0f, 22.0f, 0.45f, 150,
-      RGB32(58, 80, 116), RGB32(30, 42, 64), 140.0f, 65.0f, 4 },
+    { "F4U",      1940, 150.0f, 290.0f, 2.7f, 0.085f, 7.5f, 940.0f, 22.0f, 0.45f, 150,
+      RGB32(58, 80, 116), RGB32(30, 42, 64), 175.0f, 80.0f, 4 },
 };
 
 static int     g_score;
@@ -1678,6 +1690,22 @@ static void explode(float x, float y, unsigned color, int n, float speed, float 
         ring_spawn(x, y, 10.0f, speed * 0.62f, 0.55f, RGB32(255, 130, 60), 5.0f);
     }
     if (shake > g_shake) g_shake = shake;
+
+    /* 4.4 爆炸冲击波：半径 130 内的坦克会被往外推一下（离得越近推得越猛） */
+    {
+        int j;
+        const float R = 130.0f;
+        for (j = 0; j < MAX_ENTITIES; j++) {
+            Entity *t = &g_ent[j];
+            float dx, dy, d, f;
+            if (!t->active || (t->type != T_TANK && t->type != T_PLAYER)) continue;
+            dx = t->x - x; dy = t->y - y; d = lenf(dx, dy);
+            if (d > R || d < 0.01f) continue;
+            f = (1.0f - d / R) * 95.0f;
+            t->vx += dx / d * f;
+            t->vy += dy / d * f;
+        }
+    }
 }
 
 /* 开火炮口特效：小冲击波 + 炮口烟 + 前喷火星 */
@@ -1943,17 +1971,47 @@ static void upd_player(Entity *e, float dt)
     l = lenf(ax, ay);
     if (l > 0.0f) { ax /= l; ay /= l; }
 
-    /* 最高速度看当前载具；发动机 / 履带坏了会打折。
-     * 还是原来的算法：加速度 = 最高速度 × 9，阻尼 9 → 稳态速度 = 最高速度 */
+    /* 4.4 更贴近现实的坦克运动学：
+     *   - 车体不能瞬间掉头：按最大转向角速度把车头拧向想去的方向（速度越快转得越慢，原地也能慢慢转）
+     *   - 只能沿车头方向加速（有惯性，起步要时间）
+     *   - 履带抓地：横向侧滑速度被地面摩擦很快吃掉，不会横着漂移
+     *   - 松开按键后靠阻力慢慢滑停，有制动距离
+     * 发动机 / 履带坏了：最高速度和转向速度一起打折 */
     spd = ps->speed * tank_speed_mul(e);
-    e->vx += ax * spd * 9.0f * dt;
-    e->vy += ay * spd * 9.0f * dt;
-
     {
-        float damp = 1.0f - PLAYER_DAMP * dt;
-        if (damp < 0.0f) damp = 0.0f;
-        e->vx *= damp;
-        e->vy *= damp;
+        float ch = cosf(e->heading), sh = sinf(e->heading);
+        float fwd = e->vx * ch + e->vy * sh;           /* 沿车头方向的速度 */
+        float lat = -e->vx * sh + e->vy * ch;          /* 横向侧滑速度 */
+        float curSpd = fabsf(fwd);
+
+        if (l > 0.0f) {
+            float want = atan2f(ay, ax);
+            float diff = want - e->heading;
+            float maxTurn, throttle;
+            while (diff >  PI_F) diff -= 2.0f * PI_F;
+            while (diff < -PI_F) diff += 2.0f * PI_F;
+            maxTurn = 3.4f - 1.2f * clampf(curSpd / maxf(1.0f, spd), 0.0f, 1.0f);
+            if (!mod_ok(e, MOD_TRACKS)) maxTurn *= 0.55f;
+            e->heading += clampf(diff, -maxTurn * dt, maxTurn * dt);
+            ch = cosf(e->heading); sh = sinf(e->heading);
+            /* 车头转了以后，把速度重新投影到新的车头 / 侧面方向 */
+            {
+                float f2 = e->vx * ch + e->vy * sh;
+                float l2 = -e->vx * sh + e->vy * ch;
+                fwd = f2; lat = l2;
+            }
+            throttle = clampf(cosf(diff), 0.25f, 1.0f);   /* 方向差太多时先减速再转向 */
+            fwd += spd * 2.8f * dt * throttle;
+            if (fwd > spd) fwd = spd;
+            fwd *= 1.0f - 0.55f * dt;                      /* 滚动阻力 */
+        } else {
+            fwd *= 1.0f - 1.7f * dt;                       /* 松开油门：慢慢制动滑停 */
+        }
+        if (fwd < -spd * 0.30f) fwd = -spd * 0.30f;        /* 被撞 / 后坐力顶退的上限 */
+        lat *= 1.0f - 9.5f * dt;                           /* 履带抓地：侧滑几乎立刻消失 */
+        e->vx = ch * fwd - sh * lat;
+        e->vy = sh * fwd + ch * lat;
+        e->odo += fabsf(fwd) * dt;
     }
 
     e->x += e->vx * dt;
@@ -1965,10 +2023,7 @@ static void upd_player(Entity *e, float dt)
     if (e->y - e->r < 0.0f)                { e->y = e->r;               e->vy = 0.0f; }
     if (e->y + e->r > g_level->worldH)     { e->y = g_level->worldH - e->r; e->vy = 0.0f; }
 
-    /* 车体朝向跟着速度走，静止时保持 */
     spd = lenf(e->vx, e->vy);
-    if (spd > 30.0f)
-        e->heading = angle_lerp(e->heading, atan2f(e->vy, e->vx), clampf(dt * 8.0f, 0.0f, 1.0f));
 
     /* 炮塔：P1 跟鼠标（很跟手）；P2 跟着移动方向转（停下就保持方向）。
      * 炮塔座圈坏了就转得极慢 */
@@ -2021,12 +2076,17 @@ static void upd_player(Entity *e, float dt)
                 b->damage = ps->damage;
                 b->color = COLOR_BULLET;
                 if (e->spec == CM25_SPEC) {
-                    /* 陶式导弹：大、慢、重、命中大爆炸 */
-                    b->r = 6.5f;
-                    b->life = 2.8f;
+                    /* 陶式导弹：慢、可制导、命中大爆炸 + 溅射，威力巨大 */
+                    b->r = 7.0f;
+                    b->life = 6.5f;
                     b->heavy = 1;
                     b->vsGround = 1.0f;
                     b->color = RGB32(255, 200, 110);
+                    b->missile = 1;
+                    b->turnRate = MSL_TURN_PLAYER;
+                    b->thrust = MSL_THRUST_PLAYER;
+                    b->maxSpeed = ps->bulletSpeed * 1.45f;    /* 越飞越快：230 → 最高约 335 */
+                    b->mpid = pid;
                 } else if (e->spec == SPAA_SPEC) {
                     /* 防空车高炮：对空伤害 ×3.5，打坦克只有 6 */
                     b->dmgAir = ps->damage * 3.5f;
@@ -2043,6 +2103,12 @@ static void upd_player(Entity *e, float dt)
                 muzzle_fx(e->x + cosf(e->aim) * (e->r + 18.0f),
                           e->y + sinf(e->aim) * (e->r + 18.0f),
                           e->aim, g_shape[e->spec].barW * 0.16f * ma);
+            }
+            /* 4.4 后坐力：开炮把车往后推一点（炮越大推得越远；CM25 导弹发射反冲最大） */
+            {
+                float recoil = ps->damage * (e->spec == CM25_SPEC ? 0.55f : 0.45f);
+                e->vx -= cosf(e->aim) * recoil;
+                e->vy -= sinf(e->aim) * recoil;
             }
             if (g_shake < 2.5f) g_shake = 2.5f;
         }
@@ -2156,6 +2222,54 @@ static void upd_bullet(Entity *e, float dt)
 {
     int i, kind;
 
+    /* 4.4 CM25 制导导弹：发动机推进 + 限速转向（转弯半径 = 速度 ÷ 转向角速度，约 100~230 像素） */
+    if (e->missile) {
+        float sp = lenf(e->vx, e->vy);
+        float cur = (sp > 1.0f) ? atan2f(e->vy, e->vx) : 0.0f;
+        float tx = 0.0f, ty = 0.0f;
+        int have = 0;
+        if (e->team == 0) {
+            /* 玩家：导弹跟着准星（鼠标在世界里的位置）拐弯 —— 指哪打哪，但飞得慢，要提前带一点 */
+            tx = (float)g_mouseX + g_camX;
+            ty = (float)g_mouseY + g_camY;
+            have = 1;
+        } else {
+            Entity *tgt = nearest_player(e->x, e->y);
+            if (tgt) { tx = tgt->x; ty = tgt->y; have = 1; }
+        }
+        if (have) {
+            float want = atan2f(ty - e->y, tx - e->x);
+            float diff = want - cur;
+            while (diff >  PI_F) diff -= 2.0f * PI_F;
+            while (diff < -PI_F) diff += 2.0f * PI_F;
+            cur += clampf(diff, -e->turnRate * dt, e->turnRate * dt);
+        }
+        sp += e->thrust * dt;                       /* 发动机点火：越飞越快，到最高速封顶 */
+        if (sp > e->maxSpeed) sp = e->maxSpeed;
+        e->vx = cosf(cur) * sp;
+        e->vy = sinf(cur) * sp;
+        /* 尾焰 + 一路白烟 */
+        e->dustAcc += dt * 40.0f;
+        while (e->dustAcc > 1.0f) {
+            e->dustAcc -= 1.0f;
+            par_spawn_g(e->x - cosf(cur) * 10.0f + randf_range(-1.5f, 1.5f),
+                        e->y - sinf(cur) * 10.0f + randf_range(-1.5f, 1.5f),
+                        -cosf(cur) * randf_range(10.0f, 40.0f), -sinf(cur) * randf_range(10.0f, 40.0f),
+                        randf_range(0.35f, 0.7f), randf_range(3.0f, 5.0f),
+                        RGB32(196, 196, 190), -8.0f);
+            if (randf() < 0.45f)
+                par_spawn_g(e->x - cosf(cur) * 12.0f, e->y - sinf(cur) * 12.0f,
+                            -cosf(cur) * randf_range(60.0f, 120.0f), -sinf(cur) * randf_range(60.0f, 120.0f),
+                            randf_range(0.08f, 0.16f), randf_range(2.0f, 3.0f),
+                            RGB32(255, 180, 90), 0.0f);
+        }
+    } else if (!e->airShot) {
+        /* 4.4 空气阻力：普通炮弹一路减速（越飞越慢，远距离要多给点提前量） */
+        float drag = 1.0f - 0.42f * dt;
+        e->vx *= drag;
+        e->vy *= drag;
+    }
+
     e->x += e->vx * dt;
     e->y += e->vy * dt;
     e->life -= dt;
@@ -2171,6 +2285,12 @@ static void upd_bullet(Entity *e, float dt)
             explode(e->x, e->y, RGB32(255, 160, 80), 16, 320.0f, 3.0f);
             ring_spawn(e->x, e->y, 4.0f, 62.0f, 0.35f, RGB32(255, 190, 120), 2.5f);
             splash_damage(e->x, e->y, 70.0f, e->damage * 0.6f, e->team);
+        }
+        if (e->missile) {
+            /* 导弹没打中人自爆：照样有一圈小范围爆炸 */
+            explode(e->x, e->y, RGB32(255, 170, 80), 24, 420.0f, 5.0f);
+            ring_spawn(e->x, e->y, 6.0f, 96.0f, 0.40f, RGB32(255, 196, 120), 3.0f);
+            splash_damage_x(e->x, e->y, 90.0f, e->damage * 0.45f, e->team, e->team == 0);
         }
         kill(e);
         return;
@@ -2202,6 +2322,19 @@ static void upd_bullet(Entity *e, float dt)
         for (i = 0; i < MAX_ENTITIES; i++) {
             Entity *t = &g_ent[i];
             if (!t->active || t->type != T_TANK) continue;
+            if (e->missile) {
+                /* CM25 导弹直接命中：大爆炸 + 溅射（对附近敌车也炸），随后全额伤害 165 */
+                if (lenf(e->x - t->x, e->y - t->y) > e->r + t->r + 6.0f) continue;
+                explode(e->x, e->y, RGB32(255, 190, 110), 26, 480.0f, 6.0f);
+                ring_spawn(e->x, e->y, 8.0f, 132.0f, 0.50f, RGB32(255, 220, 150), 4.0f);
+                g_flash = 0.14f;
+                if (g_shake < 6.0f) g_shake = 6.0f;
+                kill(e);
+                splash_damage(e->x, e->y, 120.0f, e->damage * 0.55f, 0);
+                damage_tank(t, e->damage, e->x, e->y);
+                hit = 1;
+                break;
+            }
             if (e->rocket) {
                 if (lenf(e->x - t->x, e->y - t->y) > e->r + t->r + 4.0f) continue;
                 explode(e->x, e->y, RGB32(255, 170, 80), 20, 380.0f, 4.0f);
@@ -2237,6 +2370,18 @@ static void upd_bullet(Entity *e, float dt)
         for (k = 0; k < MAX_PLAYERS; k++) {
             Entity *p = g_players[k];
             if (!p || !p->active || p->type != T_PLAYER) continue;
+            if (e->missile) {
+                /* 敌方 CM25 的导弹命中玩家：直接 68 伤害 + 一圈只扣血不炸模块的溅射 */
+                if (lenf(e->x - p->x, e->y - p->y) > e->r + p->r + 6.0f) continue;
+                explode(e->x, e->y, RGB32(255, 180, 100), 24, 430.0f, 5.0f);
+                ring_spawn(e->x, e->y, 8.0f, 120.0f, 0.45f, RGB32(255, 200, 140), 3.5f);
+                g_flash = 0.12f;
+                if (g_shake < 5.5f) g_shake = 5.5f;
+                kill(e);
+                splash_damage_x(e->x, e->y, 95.0f, e->damage * 0.45f, 1, 0);
+                damage_player(p, e->damage, e->x, e->y);
+                return;
+            }
             if (e->rocket) {
                 if (lenf(e->x - p->x, e->y - p->y) > e->r + p->r + 4.0f) continue;
                 explode(e->x, e->y, RGB32(255, 170, 80), 20, 380.0f, 4.0f);
@@ -2388,6 +2533,7 @@ static void upd_tank(Entity *e, float dt)
     oldY = e->y;
     e->x += e->vx * dt;
     e->y += e->vy * dt;
+    e->odo += lenf(e->vx, e->vy) * dt;
 
     resolve_walls(e);
     if (e->x - e->r < 0.0f)            { e->x = e->r;                  e->vx = -e->vx * 0.4f; }
@@ -2456,12 +2602,20 @@ static void upd_tank(Entity *e, float dt)
                 b->team = 1;
                 b->damage = sp->damage;
                 b->color = RGB32(255, 122, 96);
-                if (e->spec == CM25_SPEC) { b->r = 6.5f; b->life = 2.8f; b->heavy = 1; }
+                if (e->spec == CM25_SPEC) {
+                    b->r = 7.0f; b->life = 6.5f; b->heavy = 1;
+                    b->missile = 1; b->turnRate = MSL_TURN_ENEMY;
+                    b->thrust = MSL_THRUST_ENEMY; b->maxSpeed = sp->bulletSpeed * 1.40f;
+                    b->vsGround = 1.0f;
+                }
                 if (e->spec == SPAA_SPEC) { b->dmgAir = sp->damage * 3.0f; b->r = 4.0f; b->color = RGB32(255, 160, 90); }
                 b->update = upd_bullet;
             }
             e->cooldown = sp->fireCd * randf_range(0.85f, 1.15f);
             e->muzzle = 0.07f;
+            /* 4.4 后坐力：敌车开炮也会被顶退一点 */
+            e->vx -= cosf(e->aim) * sp->damage * 0.42f;
+            e->vy -= sinf(e->aim) * sp->damage * 0.42f;
             muzzle_fx(e->x + cosf(e->aim) * (e->r + 18.0f),
                       e->y + sinf(e->aim) * (e->r + 18.0f),
                       e->aim, g_shape[e->spec].barW * 0.16f);
@@ -3357,6 +3511,40 @@ static void update_all(float dt)
         if (e->update) e->update(e, dt);
     }
 
+    /* 4.4 车辆软碰撞：两辆车挤到一起会互相推开（用血量粗当质量，重车推轻车），并沿碰撞方向交换一点动量 */
+    if (g_gameMode == GM_TANK && g_state == 0) {
+        int j;
+        for (i = 0; i < MAX_ENTITIES; i++) {
+            Entity *a = &g_ent[i];
+            if (!a->active || (a->type != T_TANK && a->type != T_PLAYER)) continue;
+            for (j = i + 1; j < MAX_ENTITIES; j++) {
+                Entity *b = &g_ent[j];
+                float dx, dy, d, minD, push, ma, mb, nx, ny;
+                if (!b->active || (b->type != T_TANK && b->type != T_PLAYER)) continue;
+                dx = b->x - a->x; dy = b->y - a->y; d = lenf(dx, dy);
+                minD = a->r + b->r;
+                if (d >= minD) continue;
+                if (d < 0.001f) { dx = 1.0f; dy = 0.0f; d = 1.0f; }
+                nx = dx / d; ny = dy / d;
+                push = minD - d;
+                ma = (float)(a->maxHp > 0 ? a->maxHp : 100);
+                mb = (float)(b->maxHp > 0 ? b->maxHp : 100);
+                a->x -= nx * push * (mb / (ma + mb));
+                a->y -= ny * push * (mb / (ma + mb));
+                b->x += nx * push * (ma / (ma + mb));
+                b->y += ny * push * (ma / (ma + mb));
+                {
+                    float rvn = (b->vx - a->vx) * nx + (b->vy - a->vy) * ny;
+                    if (rvn < 0.0f) {
+                        float imp = -rvn * 1.25f / (1.0f / ma + 1.0f / mb);
+                        a->vx -= imp / ma * nx; a->vy -= imp / ma * ny;
+                        b->vx += imp / mb * nx; b->vy += imp / mb * ny;
+                    }
+                }
+            }
+        }
+    }
+
     par_update(dt);
     ring_update(dt);
     float_update(dt);
@@ -3693,153 +3881,388 @@ static void draw_tank_body(const Entity *e, const TankShape *sh, unsigned body, 
                            float tint)
 {
     unsigned dark = shade(trim, 0.72f);
+    unsigned hi = shade(body, 1.14f * tint);
+    unsigned lo = shade(body, 0.80f * tint);
     float hw = sh->hw, hl = sh->hl;
-    float lx[10], ly[10];
+    float lx[12], ly[12];
+    float sx = TO_SX(e->x) + g_shakeX, sy = TO_SY(e->y) + g_shakeY;
     int k;
+    int sp = e->spec;
+    float ca = cosf(e->aim), sa = sinf(e->aim);
 
     /* --- 影子 --- */
-    fill_ellipse_blend(TO_SX(e->x) + 5.0f + g_shakeX, TO_SY(e->y) + 8.0f + g_shakeY,
-                       hl * 1.02f, hw * 1.16f, RGB32(0, 0, 0), 0.34f);
+    fill_ellipse_blend(sx + 5.0f, sy + 8.0f, hl * 1.02f, hw * 1.16f, RGB32(0, 0, 0), 0.34f);
 
-    /* --- 两条履带：外框 + 内带 + 履带板齿 --- */
+    /* --- 两条履带：外框 + 内带 + 随里程滚动的履带齿 + 主动轮/诱导轮 --- */
     for (k = -1; k <= 1; k += 2) {
         float ty = (float)k * (hw + sh->trackW * 0.40f);
         float tw = sh->trackW;
+        float seg = (hl * 1.9f) / 9.0f;
+        float off = fmodf(e->odo * 0.55f, seg);
         int t;
+        if (off < 0.0f) off += seg;
 
-        /* 外框（最暗） */
-        lx[0] =  hl * 0.995f; ly[0] = ty - tw * 0.5f;
-        lx[1] =  hl * 0.995f; ly[1] = ty + tw * 0.5f;
-        lx[2] = -hl * 0.995f; ly[2] = ty + tw * 0.5f;
-        lx[3] = -hl * 0.995f; ly[3] = ty - tw * 0.5f;
-        tank_poly(e, e->heading, lx, ly, 4, shade(trim, 0.42f));
+        lx[0] =  hl * 1.00f; ly[0] = ty - tw * 0.5f;
+        lx[1] =  hl * 1.00f; ly[1] = ty + tw * 0.5f;
+        lx[2] = -hl * 1.00f; ly[2] = ty + tw * 0.5f;
+        lx[3] = -hl * 1.00f; ly[3] = ty - tw * 0.5f;
+        tank_poly(e, e->heading, lx, ly, 4, RGB32(18, 18, 20));
 
-        /* 内带（稍亮，表示履带表面） */
-        lx[0] =  hl * 0.93f; ly[0] = ty - tw * 0.30f;
-        lx[1] =  hl * 0.93f; ly[1] = ty + tw * 0.30f;
-        lx[2] = -hl * 0.93f; ly[2] = ty + tw * 0.30f;
-        lx[3] = -hl * 0.93f; ly[3] = ty - tw * 0.30f;
-        tank_poly(e, e->heading, lx, ly, 4, shade(trim, 0.78f));
+        lx[0] =  hl * 0.95f; ly[0] = ty - tw * 0.32f;
+        lx[1] =  hl * 0.95f; ly[1] = ty + tw * 0.32f;
+        lx[2] = -hl * 0.95f; ly[2] = ty + tw * 0.32f;
+        lx[3] = -hl * 0.95f; ly[3] = ty - tw * 0.32f;
+        tank_poly(e, e->heading, lx, ly, 4, shade(trim, 0.66f));
 
-        /* 履带板：一条条横齿 */
-        for (t = -8; t <= 8; t++) {
-            float px = (float)t * (hl * 0.98f / 8.0f);
+        for (t = 0; t <= 9; t++) {
+            float px = -hl * 0.95f + off + (float)t * seg;
             float x0, y0, x1, y1;
-            tank_pt(e, e->heading, px, ty - tw * 0.46f, &x0, &y0);
-            tank_pt(e, e->heading, px, ty + tw * 0.46f, &x1, &y1);
+            if (px > hl * 0.95f) continue;
+            tank_pt(e, e->heading, px, ty - tw * 0.45f, &x0, &y0);
+            tank_pt(e, e->heading, px, ty + tw * 0.45f, &x1, &y1);
             line((int)x0, (int)y0, (int)x1, (int)y1, shade(trim, 1.02f));
+        }
+        /* 主动轮（前）+ 诱导轮（后） */
+        {
+            float x0, y0, x1, y1;
+            tank_pt(e, e->heading, hl * 0.80f, ty, &x0, &y0);
+            fill_ellipse(x0, y0, tw * 0.34f, tw * 0.34f, RGB32(24, 24, 26));
+            fill_ellipse(x0, y0, tw * 0.15f, tw * 0.15f, hi);
+            tank_pt(e, e->heading, -hl * 0.80f, ty, &x1, &y1);
+            fill_ellipse(x1, y1, tw * 0.32f, tw * 0.32f, RGB32(24, 24, 26));
+            fill_ellipse(x1, y1, tw * 0.14f, tw * 0.14f, lo);
+        }
+        /* HEAVY：侧裙板遮住履带外侧一半 */
+        if (sp == 2) {
+            lx[0] = hl * 0.93f; ly[0] = ty - tw * 0.55f;
+            lx[1] = hl * 0.93f; ly[1] = ty + tw * 0.04f;
+            lx[2] = -hl * 0.93f; ly[2] = ty + tw * 0.04f;
+            lx[3] = -hl * 0.93f; ly[3] = ty - tw * 0.55f;
+            tank_poly(e, e->heading, lx, ly, 4, shade(body, 0.70f * tint));
         }
     }
 
-    /* --- 车体（前部收窄的八边形，比正圆像坦克） --- */
-    lx[0] =  hl * 0.96f; ly[0] = -hw * 0.52f;
-    lx[1] =  hl * 1.02f; ly[1] =  0.0f;
-    lx[2] =  hl * 0.96f; ly[2] =  hw * 0.52f;
-    lx[3] = -hl * 0.62f; ly[3] =  hw * 1.0f;
-    lx[4] = -hl * 1.00f; ly[4] =  hw * 0.66f;
-    lx[5] = -hl * 1.00f; ly[5] = -hw * 0.66f;
-    lx[6] = -hl * 0.62f; ly[6] = -hw * 1.0f;
-    tank_poly(e, e->heading, lx, ly, 7, dark);        /* 先画一圈暗边 */
-    {
-        float ix[7], iy[7];
-        int i;
-        for (i = 0; i < 7; i++) { ix[i] = lx[i] * 0.92f; iy[i] = ly[i] * 0.9f; }
-        tank_poly(e, e->heading, ix, iy, 7, body);
+    /* --- 车体：按车型区分轮廓 --- */
+    if (sp == 6) {
+        /* CM25 / M113：方盒子车体，车头一块大斜装甲 */
+        lx[0] = hl * 0.72f; ly[0] = -hw * 0.92f;
+        lx[1] = hl * 1.00f; ly[1] = -hw * 0.55f;
+        lx[2] = hl * 1.00f; ly[2] =  hw * 0.55f;
+        lx[3] = hl * 0.72f; ly[3] =  hw * 0.92f;
+        lx[4] = -hl * 0.98f; ly[4] = hw * 0.92f;
+        lx[5] = -hl * 0.98f; ly[5] = -hw * 0.92f;
+        tank_poly(e, e->heading, lx, ly, 6, dark);
+        for (k = 0; k < 6; k++) { lx[k] *= 0.92f; ly[k] *= 0.90f; }
+        tank_poly(e, e->heading, lx, ly, 6, body);
+    } else if (sp == 2) {
+        /* HEAVY：厚重方车体 + 前部斜甲 */
+        lx[0] = hl * 0.86f; ly[0] = -hw * 0.72f;
+        lx[1] = hl * 1.00f; ly[1] = -hw * 0.30f;
+        lx[2] = hl * 1.00f; ly[2] =  hw * 0.30f;
+        lx[3] = hl * 0.86f; ly[3] =  hw * 0.72f;
+        lx[4] = -hl * 0.86f; ly[4] =  hw * 0.94f;
+        lx[5] = -hl * 1.00f; ly[5] =  hw * 0.55f;
+        lx[6] = -hl * 1.00f; ly[6] = -hw * 0.55f;
+        lx[7] = -hl * 0.86f; ly[7] = -hw * 0.94f;
+        tank_poly(e, e->heading, lx, ly, 8, dark);
+        for (k = 0; k < 8; k++) { lx[k] *= 0.93f; ly[k] *= 0.91f; }
+        tank_poly(e, e->heading, lx, ly, 8, body);
+    } else if (sp == 4 || sp == 5) {
+        /* IFV / BMPT：楔形车头 + 平直侧甲 */
+        lx[0] = hl * 0.78f; ly[0] = -hw * 0.55f;
+        lx[1] = hl * 1.00f; ly[1] = -hw * 0.22f;
+        lx[2] = hl * 1.00f; ly[2] =  hw * 0.22f;
+        lx[3] = hl * 0.78f; ly[3] =  hw * 0.55f;
+        lx[4] = hl * 0.45f; ly[4] =  hw * 0.95f;
+        lx[5] = -hl * 0.80f; ly[5] = hw * 0.95f;
+        lx[6] = -hl * 0.98f; ly[6] = hw * 0.70f;
+        lx[7] = -hl * 0.98f; ly[7] = -hw * 0.70f;
+        lx[8] = -hl * 0.80f; ly[8] = -hw * 0.95f;
+        lx[9] = hl * 0.45f; ly[9] = -hw * 0.95f;
+        tank_poly(e, e->heading, lx, ly, 10, dark);
+        for (k = 0; k < 10; k++) { lx[k] *= 0.92f; ly[k] *= 0.90f; }
+        tank_poly(e, e->heading, lx, ly, 10, body);
+    } else {
+        /* 其余：前部收窄的八边形 */
+        lx[0] =  hl * 0.96f; ly[0] = -hw * 0.52f;
+        lx[1] =  hl * 1.02f; ly[1] =  0.0f;
+        lx[2] =  hl * 0.96f; ly[2] =  hw * 0.52f;
+        lx[3] = -hl * 0.62f; ly[3] =  hw * 1.0f;
+        lx[4] = -hl * 1.00f; ly[4] =  hw * 0.66f;
+        lx[5] = -hl * 1.00f; ly[5] = -hw * 0.66f;
+        lx[6] = -hl * 0.62f; ly[6] = -hw * 1.0f;
+        tank_poly(e, e->heading, lx, ly, 7, dark);
+        for (k = 0; k < 7; k++) { lx[k] *= 0.92f; ly[k] *= 0.90f; }
+        tank_poly(e, e->heading, lx, ly, 7, body);
     }
 
     /* 首上装甲高光 */
-    lx[0] = hl * 0.94f; ly[0] = -hw * 0.46f;
-    lx[1] = hl * 0.99f; ly[1] =  0.0f;
-    lx[2] = hl * 0.94f; ly[2] =  hw * 0.46f;
-    lx[3] = hl * 0.42f; ly[3] =  hw * 0.40f;
-    lx[4] = hl * 0.42f; ly[4] = -hw * 0.40f;
-    tank_poly(e, e->heading, lx, ly, 5, shade(body, 1.10f * tint));
+    lx[0] = hl * 0.92f; ly[0] = -hw * 0.44f;
+    lx[1] = hl * 0.98f; ly[1] =  0.0f;
+    lx[2] = hl * 0.92f; ly[2] =  hw * 0.44f;
+    lx[3] = hl * 0.42f; ly[3] =  hw * 0.38f;
+    lx[4] = hl * 0.42f; ly[4] = -hw * 0.38f;
+    tank_poly(e, e->heading, lx, ly, 5, hi);
 
-    /* 后部动力舱：暗一块 */
-    lx[0] = -hl * 0.30f; ly[0] = -hw * 0.72f;
-    lx[1] = -hl * 0.30f; ly[1] =  hw * 0.72f;
-    lx[2] = -hl * 0.95f; ly[2] =  hw * 0.60f;
-    lx[3] = -hl * 0.95f; ly[3] = -hw * 0.60f;
-    tank_poly(e, e->heading, lx, ly, 4, shade(body, 0.80f * tint));
+    /* 后部动力舱：暗一块 + 散热格栅 */
+    lx[0] = -hl * 0.30f; ly[0] = -hw * 0.70f;
+    lx[1] = -hl * 0.30f; ly[1] =  hw * 0.70f;
+    lx[2] = -hl * 0.94f; ly[2] =  hw * 0.58f;
+    lx[3] = -hl * 0.94f; ly[3] = -hw * 0.58f;
+    tank_poly(e, e->heading, lx, ly, 4, lo);
+    {
+        int g;
+        for (g = 0; g < 3; g++) {
+            float x0, y0, x1, y1, gx = -hl * (0.42f + 0.15f * (float)g);
+            tank_pt(e, e->heading, gx, -hw * 0.50f, &x0, &y0);
+            tank_pt(e, e->heading, gx,  hw * 0.50f, &x1, &y1);
+            line((int)x0, (int)y0, (int)x1, (int)y1, dark);
+        }
+    }
 
     /* 侧裙板线 */
     {
         float x0, y0, x1, y1;
         tank_pt(e, e->heading, -hl * 0.9f, -hw * 0.98f, &x0, &y0);
         tank_pt(e, e->heading,  hl * 0.9f, -hw * 0.98f, &x1, &y1);
-        line((int)x0, (int)y0, (int)x1, (int)y1, shade(body, 1.3f));
+        line((int)x0, (int)y0, (int)x1, (int)y1, shade(body, 1.28f * tint));
         tank_pt(e, e->heading, -hl * 0.9f,  hw * 0.98f, &x0, &y0);
         tank_pt(e, e->heading,  hl * 0.9f,  hw * 0.98f, &x1, &y1);
-        line((int)x0, (int)y0, (int)x1, (int)y1, shade(body, 1.3f));
+        line((int)x0, (int)y0, (int)x1, (int)y1, shade(body, 1.28f * tint));
     }
 
-    /* 迷彩：两小块深色斑 */
-    lx[0] = hl * 0.15f; ly[0] = -hw * 0.62f;
-    lx[1] = hl * 0.55f; ly[1] = -hw * 0.18f;
-    lx[2] = hl * 0.10f; ly[2] =  hw * 0.05f;
-    tank_poly(e, e->heading, lx, ly, 3, shade(body, 0.80f * tint));
-    if (sh->hw > 12.0f) {
-        lx[0] = -hl * 0.55f; ly[0] = -hw * 0.30f;
-        lx[1] = -hl * 0.20f; ly[1] =  hw * 0.10f;
-        lx[2] = -hl * 0.60f; ly[2] =  hw * 0.45f;
-        tank_poly(e, e->heading, lx, ly, 3, shade(body, 0.86f * tint));
-    }
-
-    /* 前灯 + 尾部排气口：几颗小点，远看就有"车"的辨识度 */
+    /* 前灯 */
     {
         float x0, y0;
-        tank_pt(e, e->heading, hl * 0.94f, -hw * 0.60f, &x0, &y0);
-        fill_ellipse(x0, y0, 2.6f, 2.6f, RGB32(236, 230, 186));
-        tank_pt(e, e->heading, hl * 0.94f,  hw * 0.60f, &x0, &y0);
-        fill_ellipse(x0, y0, 2.6f, 2.6f, RGB32(236, 230, 186));
-        tank_pt(e, e->heading, -hl * 0.99f, -hw * 0.40f, &x0, &y0);
-        fill_ellipse(x0, y0, 3.2f, 3.2f, RGB32(22, 22, 24));
-        tank_pt(e, e->heading, -hl * 0.99f,  hw * 0.40f, &x0, &y0);
-        fill_ellipse(x0, y0, 3.2f, 3.2f, RGB32(22, 22, 24));
+        tank_pt(e, e->heading, hl * 0.92f, -hw * 0.58f, &x0, &y0);
+        fill_ellipse(x0, y0, 2.7f, 2.7f, RGB32(240, 234, 190));
+        tank_pt(e, e->heading, hl * 0.92f,  hw * 0.58f, &x0, &y0);
+        fill_ellipse(x0, y0, 2.7f, 2.7f, RGB32(240, 234, 190));
+    }
+    /* 尾部排气口 */
+    {
+        float x0, y0;
+        tank_pt(e, e->heading, -hl * 0.98f, -hw * 0.40f, &x0, &y0);
+        fill_ellipse(x0, y0, 3.2f, 3.2f, RGB32(20, 20, 22));
+        tank_pt(e, e->heading, -hl * 0.98f,  hw * 0.40f, &x0, &y0);
+        fill_ellipse(x0, y0, 3.2f, 3.2f, RGB32(20, 20, 22));
+    }
+
+    /* --- 各车型专属车体细节（4.4 全面重画） --- */
+    if (sp == 0) {
+        /* LIGHT：车头两块备用履带板、车体小、尾部天线 */
+        float x0, y0;
+        lx[0] = hl * 0.62f; ly[0] = -hw * 0.42f;
+        lx[1] = hl * 0.80f; ly[1] = -hw * 0.42f;
+        lx[2] = hl * 0.80f; ly[2] = -hw * 0.10f;
+        lx[3] = hl * 0.62f; ly[3] = -hw * 0.10f;
+        tank_poly(e, e->heading, lx, ly, 4, dark);
+        lx[0] = hl * 0.62f; ly[0] =  hw * 0.10f;
+        lx[1] = hl * 0.80f; ly[1] =  hw * 0.10f;
+        lx[2] = hl * 0.80f; ly[2] =  hw * 0.42f;
+        lx[3] = hl * 0.62f; ly[3] =  hw * 0.42f;
+        tank_poly(e, e->heading, lx, ly, 4, dark);
+        tank_pt(e, e->heading, -hl * 0.62f, -hw * 0.74f, &x0, &y0);
+        line_f(x0, y0, x0 - hl * 0.42f, y0 - hl * 0.10f, RGB32(30, 30, 30));
+    } else if (sp == 1) {
+        /* MEDIUM：两侧翼子板储物箱 + 车尾备用油桶，一眼像中型主力坦克 */
+        for (k = -1; k <= 1; k += 2) {
+            float x0, y0, x1, y1;
+            tank_pt(e, e->heading, -hl * 0.10f, (float)k * hw * 1.12f, &x0, &y0);
+            tank_pt(e, e->heading,  hl * 0.36f, (float)k * hw * 1.12f, &x1, &y1);
+            sline(x0, y0, x1, y1, 5.0f, RGB32(16, 16, 18));
+            sline(x0, y0, x1, y1, 3.2f, lo);
+            {
+                float cx, cy;
+                tank_pt(e, e->heading, -hl * 0.72f, (float)k * hw * 0.52f, &cx, &cy);
+                fill_ellipse(cx, cy, 4.4f, 4.4f, RGB32(30, 30, 30));
+                fill_ellipse(cx, cy, 3.4f, 3.4f, shade(body, 0.90f * tint));
+            }
+        }
+    } else if (sp == 2) {
+        /* HEAVY：车尾两只油桶 + 双排气管 + 车头装甲砖 */
+        float cx, cy;
+        tank_pt(e, e->heading, -hl * 0.92f, -hw * 0.12f, &cx, &cy);
+        fill_ellipse(cx, cy, 6.0f, 6.0f, RGB32(20, 20, 22));
+        fill_ellipse(cx, cy, 4.8f, 4.8f, shade(body, 0.95f * tint));
+        tank_pt(e, e->heading, -hl * 0.92f,  hw * 0.12f, &cx, &cy);
+        fill_ellipse(cx, cy, 6.0f, 6.0f, RGB32(20, 20, 22));
+        fill_ellipse(cx, cy, 4.8f, 4.8f, shade(body, 0.95f * tint));
+        tank_pt(e, e->heading, hl * 0.72f, -hw * 0.34f, &cx, &cy);
+        fill_ellipse(cx, cy, 3.4f, 3.4f, RGB32(60, 60, 64));
+        tank_pt(e, e->heading, hl * 0.72f,  hw * 0.34f, &cx, &cy);
+        fill_ellipse(cx, cy, 3.4f, 3.4f, RGB32(60, 60, 64));
+        /* 装甲砖：车体前部几块小方块 */
+        {
+            int b;
+            for (b = -1; b <= 1; b++) {
+                float bx = hl * 0.58f, by = (float)b * hw * 0.44f;
+                tank_pt(e, e->heading, bx, by, &cx, &cy);
+                fill_ellipse(cx, cy, 3.8f, 3.8f, dark);
+                fill_ellipse(cx, cy, 2.6f, 2.6f, shade(body, 1.05f * tint));
+            }
+        }
+    } else if (sp == 3) {
+        /* SNIPER：伪装网条纹（几条深绿/棕色斜线）+ 车尾测距盒 */
+        float cx, cy;
+        tank_pt(e, e->heading, -hl * 0.52f, -hw * 0.30f, &cx, &cy);
+        fill_ellipse(cx, cy, 4.2f, 4.2f, RGB32(52, 70, 44));
+        tank_pt(e, e->heading, -hl * 0.52f,  hw * 0.34f, &cx, &cy);
+        fill_ellipse(cx, cy, 3.4f, 3.4f, RGB32(84, 62, 38));
+        lx[0] = hl * 0.30f; ly[0] = -hw * 0.70f;
+        lx[1] = hl * 0.62f; ly[1] = -hw * 0.18f;
+        tank_pt(e, e->heading, lx[0], ly[0], &lx[0], &ly[0]);
+        tank_pt(e, e->heading, lx[1], ly[1], &lx[1], &ly[1]);
+        line((int)lx[0], (int)ly[0], (int)lx[1], (int)ly[1], RGB32(60, 78, 48));
+    } else if (sp == 4) {
+        /* IFV：车尾载员舱门线 + 两侧射击孔 + 车头格栅 */
+        float x0, y0, x1, y1;
+        tank_pt(e, e->heading, -hl * 0.46f, -hw * 0.80f, &x0, &y0);
+        tank_pt(e, e->heading, -hl * 0.46f,  hw * 0.80f, &x1, &y1);
+        line((int)x0, (int)y0, (int)x1, (int)y1, dark);
+        for (k = -1; k <= 1; k += 2) {
+            int q;
+            for (q = 0; q < 3; q++) {
+                float cx, cy;
+                tank_pt(e, e->heading, -hl * (0.62f + 0.10f * (float)q), (float)k * hw * 0.88f, &cx, &cy);
+                fill_ellipse(cx, cy, 2.2f, 2.2f, RGB32(24, 24, 26));
+            }
+        }
+        lx[0] = hl * 0.80f; ly[0] = -hw * 0.30f;
+        lx[1] = hl * 0.96f; ly[1] = -hw * 0.18f;
+        lx[2] = hl * 0.96f; ly[2] =  hw * 0.18f;
+        lx[3] = hl * 0.80f; ly[3] =  hw * 0.30f;
+        tank_poly(e, e->heading, lx, ly, 4, dark);
+    } else if (sp == 5) {
+        /* BMPT：车体正面反应装甲砖（两排）+ 车尾格栅条 */
+        int b, r;
+        for (r = 0; r < 2; r++) {
+            for (b = -2; b <= 2; b++) {
+                float cx, cy;
+                tank_pt(e, e->heading, hl * (0.74f - 0.16f * (float)r), (float)b * hw * 0.36f, &cx, &cy);
+                fill_ellipse(cx, cy, 3.7f, 3.7f, RGB32(26, 26, 28));
+                fill_ellipse(cx, cy, 2.8f, 2.8f, shade(body, 1.12f * tint));
+            }
+        }
+        for (b = -1; b <= 1; b++) {
+            float x0, y0, x1, y1;
+            tank_pt(e, e->heading, -hl * 0.84f, (float)b * hw * 0.28f, &x0, &y0);
+            tank_pt(e, e->heading, -hl * 0.36f, (float)b * hw * 0.28f, &x1, &y1);
+            line((int)x0, (int)y0, (int)x1, (int)y1, RGB32(80, 96, 70));
+        }
+    } else if (sp == 6) {
+        /* CM25：车头防浪板 + 尾部载员舱跳板轮廓 + 侧面浮筒线 */
+        float x0, y0, x1, y1;
+        tank_pt(e, e->heading, hl * 0.88f, -hw * 0.52f, &x0, &y0);
+        tank_pt(e, e->heading, hl * 1.04f,  0.0f, &x1, &y1);
+        line((int)x0, (int)y0, (int)x1, (int)y1, RGB32(20, 20, 22));
+        tank_pt(e, e->heading, -hl * 0.72f, -hw * 0.86f, &x0, &y0);
+        tank_pt(e, e->heading, -hl * 0.72f,  hw * 0.86f, &x1, &y1);
+        line((int)x0, (int)y0, (int)x1, (int)y1, dark);
+        tank_pt(e, e->heading, -hl * 0.88f, -hw * 0.78f, &x0, &y0);
+        tank_pt(e, e->heading, -hl * 0.88f,  hw * 0.78f, &x1, &y1);
+        line((int)x0, (int)y0, (int)x1, (int)y1, shade(body, 1.22f * tint));
+    } else if (sp == 7) {
+        /* SPAA：车体四角驻锄（支撑脚）+ 后部发电机箱 */
+        int q;
+        for (q = 0; q < 4; q++) {
+            float cx, cy, fx = ((q & 1) ? -1.0f : 1.0f), fy = ((q & 2) ? -1.0f : 1.0f);
+            float ox = ((q & 1) ? -hl * 0.88f : hl * 0.72f) + fx * 7.0f;
+            float oy = fy * (hw * 0.80f + 4.0f);
+            tank_pt(e, e->heading, ox, oy, &cx, &cy);
+            fill_ellipse(cx, cy, 2.8f, 2.8f, RGB32(180, 180, 188));
+        }
+        lx[0] = -hl * 0.80f; ly[0] = -hw * 0.30f;
+        lx[1] = -hl * 0.42f; ly[1] = -hw * 0.30f;
+        lx[2] = -hl * 0.42f; ly[2] =  hw * 0.30f;
+        lx[3] = -hl * 0.80f; ly[3] =  hw * 0.30f;
+        tank_poly(e, e->heading, lx, ly, 4, dark);
+    } else {
+        /* 默认迷彩斑 */
+        lx[0] = hl * 0.15f; ly[0] = -hw * 0.62f;
+        lx[1] = hl * 0.55f; ly[1] = -hw * 0.18f;
+        lx[2] = hl * 0.10f; ly[2] =  hw * 0.05f;
+        tank_poly(e, e->heading, lx, ly, 3, lo);
     }
 
     /* --- 炮塔 --- */
     {
-        float tx = TO_SX(e->x) + g_shakeX, ty = TO_SY(e->y) + g_shakeY;
-        float ca = cosf(e->aim), sa = sinf(e->aim);
+        float tx = sx, ty = sy;
         float r = sh->turret;
+        float rr = r;
+
+        if (sp == 0) rr = r * 0.92f;
+        if (sp == 2) rr = r * 1.04f;
+        if (sp == 5 || sp == 6) rr = r * 0.96f;
 
         /* 炮塔座圈 */
-        fill_ellipse(tx, ty, r * 1.14f, r * 1.14f, shade(dark, 0.78f));
-        /* 炮塔尾舱：往后伸一块，圆炮塔就不会像个球 */
+        fill_ellipse(tx, ty, rr * 1.16f, rr * 1.16f, shade(dark, 0.76f));
+        /* 炮塔尾舱 */
         {
-            float bx = tx - ca * r * 1.35f, by = ty - sa * r * 1.35f;
-            sline(tx - ca * r * 0.2f, ty - sa * r * 0.2f, bx, by, r * 1.0f, shade(body, 0.86f * tint));
+            float bl = (sp == 2) ? 1.65f : ((sp == 3) ? 0.95f : 1.38f);
+            float bx = tx - ca * rr * bl, by = ty - sa * rr * bl;
+            sline(tx - ca * rr * 0.2f, ty - sa * rr * 0.2f, bx, by, rr * ((sp == 2) ? 1.10f : 0.96f), lo);
         }
         /* 炮塔本体 */
-        fill_ellipse(tx - ca * r * 0.10f, ty - sa * r * 0.10f, r, r, shade(body, 0.95f * tint));
-        /* 炮盾：炮塔前面那块 */
-        fill_ellipse(tx + ca * r * 0.55f, ty + sa * r * 0.55f, r * 0.5f, r * 0.5f, shade(body, 1.06f * tint));
+        fill_ellipse(tx - ca * rr * 0.10f, ty - sa * rr * 0.10f, rr, rr, shade(body, 0.95f * tint));
+        /* 炮盾 */
+        fill_ellipse(tx + ca * rr * 0.52f, ty + sa * rr * 0.52f, rr * 0.52f, rr * 0.52f, hi);
 
-        /* 车长塔 + 舱盖（颜色别太跳，不然远看是个白点） */
-        fill_ellipse(tx - ca * r * 0.20f - sa * r * 0.36f,
-                     ty - sa * r * 0.20f + ca * r * 0.36f, r * 0.30f, r * 0.30f, shade(body, 0.80f * tint));
-        fill_ellipse(tx - ca * r * 0.20f - sa * r * 0.36f,
-                     ty - sa * r * 0.20f + ca * r * 0.36f, r * 0.15f, r * 0.15f, shade(body, 1.12f * tint));
-
-        /* --- 炮管：先描一圈黑边，再盖本体，最后加粗炮口制退器 --- */
+        /* 车长塔 + 舱盖（各车型位置略不同） */
         {
-            float bx = tx + ca * r * 0.75f, by = ty + sa * r * 0.75f;
+            float cx = tx - ca * rr * 0.22f - sa * rr * ((sp == 3 || sp == 6) ? 0.50f : 0.38f);
+            float cy = ty - sa * rr * 0.22f + ca * rr * ((sp == 3 || sp == 6) ? 0.50f : 0.38f);
+            fill_ellipse(cx, cy, rr * 0.32f, rr * 0.32f, lo);
+            fill_ellipse(cx, cy, rr * 0.16f, rr * 0.16f, shade(body, 1.14f * tint));
+        }
+        /* 装填手舱盖（重型/狙击/CM25 有） */
+        if (sp == 2 || sp == 3 || sp == 6) {
+            float cx = tx - ca * rr * 0.28f + sa * rr * 0.42f;
+            float cy = ty - sa * rr * 0.28f - ca * rr * 0.42f;
+            fill_ellipse(cx, cy, rr * 0.26f, rr * 0.26f, lo);
+            fill_ellipse(cx, cy, rr * 0.12f, rr * 0.12f, shade(body, 1.08f * tint));
+        }
+
+        /* --- 主炮管：黑边 + 本体 + 高光 --- */
+        {
+            float bx = tx + ca * rr * 0.75f, by = ty + sa * rr * 0.75f;
             float ex = tx + ca * sh->barrel, ey = ty + sa * sh->barrel;
-            sline(bx, by, ex, ey, sh->barW + 2.4f, RGB32(14, 14, 16));
-            sline(bx, by, ex, ey, sh->barW, shade(body, 0.70f * tint));
+            float barW = sh->barW;
+            if (sp == 0) barW = sh->barW * 0.86f;
+            if (sp == 4) barW = sh->barW * 0.92f;
+            sline(bx, by, ex, ey, barW + 2.6f, RGB32(12, 12, 14));
+            sline(bx, by, ex, ey, barW, shade(body, 0.70f * tint));
             sline(bx, by, tx + ca * (sh->barrel - 9.0f), ty + sa * (sh->barrel - 9.0f),
-                  sh->barW * 0.45f, shade(body, 1.22f * tint));
-            /* 炮口制退器 */
+                  barW * 0.42f, shade(body, 1.24f * tint));
+            /* 炮口制退器：重型/狙击特别大，轻型是胡椒罐 */
             {
                 float mx = tx + ca * (sh->barrel - 2.0f);
                 float my = ty + sa * (sh->barrel - 2.0f);
-                fill_ellipse(mx, my, sh->barW * 0.80f + 1.0f, sh->barW * 0.80f + 1.0f, RGB32(14, 14, 16));
-                fill_ellipse(mx, my, sh->barW * 0.72f, sh->barW * 0.72f, shade(body, 0.95f * tint));
+                float mr = barW * ((sp == 2 || sp == 3) ? 1.05f : 0.80f) + 1.0f;
+                fill_ellipse(mx, my, mr + 0.8f, mr + 0.8f, RGB32(12, 12, 14));
+                fill_ellipse(mx, my, mr, mr, shade(body, 0.95f * tint));
+                if (sp == 0) {
+                    /* 胡椒罐：炮口一排小孔 */
+                    float px = mx - sa * 2.0f, py = my + ca * 2.0f;
+                    fill_ellipse(px, py, 1.2f, 1.2f, RGB32(14, 14, 16));
+                    fill_ellipse(mx + sa * 2.0f, my - ca * 2.0f, 1.2f, 1.2f, RGB32(14, 14, 16));
+                }
+                if (sp == 2 || sp == 3) {
+                    /* 大制退器：两侧开槽条 */
+                    float px = mx - ca * 4.0f, py = my - sa * 4.0f;
+                    sline(px - sa * mr * 0.75f, py + ca * mr * 0.75f, px + sa * mr * 0.75f, py - ca * mr * 0.75f,
+                          1.6f, RGB32(14, 14, 16));
+                }
+            }
+            /* 狙击：炮管缠伪装带 */
+            if (sp == 3) {
+                float mx = tx + ca * (sh->barrel * 0.62f), my = ty + sa * (sh->barrel * 0.62f);
+                sline(mx - sa * barW * 0.9f, my + ca * barW * 0.9f, mx + sa * barW * 0.9f, my - ca * barW * 0.9f,
+                      1.6f, RGB32(60, 78, 48));
             }
         }
 
-        /* 炮口火光：外层橙光 + 中层黄光 + 白芯 + 十字星芒，随炮口剩余时间收缩 */
+        /* 炮口火光 */
         if (e->muzzle > 0.0f) {
             float mf = clampf(e->muzzle / 0.07f, 0.0f, 1.0f);
             float mx = tx + ca * (sh->barrel + 4.0f);
@@ -3858,43 +4281,119 @@ static void draw_tank_body(const Entity *e, const TankShape *sh, unsigned body, 
             }
         }
 
-        /* --- 载具小特征：BMPT / 防空车是双联装，CM25 是方盒导弹发射器 --- */
-        if (e->spec == BMPT_SPEC || e->spec == SPAA_SPEC) {
-            float off = sh->barW * 2.2f + 1.0f;
-            float bx = tx + ca * r * 0.75f - sa * off, by = ty + sa * r * 0.75f + ca * off;
-            float ex = tx + ca * sh->barrel - sa * off, ey = ty + sa * sh->barrel + ca * off;
-            sline(bx, by, ex, ey, sh->barW + 2.4f, RGB32(14, 14, 16));
-            sline(bx, by, ex, ey, sh->barW, shade(body, 0.72f * tint));
-            if (e->spec == SPAA_SPEC) {
-                float dx = tx - ca * r * 1.15f + sa * r * 0.65f;
-                float dy = ty - sa * r * 1.15f - ca * r * 0.65f;
-                fill_ellipse(dx, dy, r * 0.62f, r * 0.50f, shade(body, 1.18f * tint));
-                fill_ellipse(dx, dy, r * 0.30f, r * 0.24f, RGB32(40, 60, 70));
+        /* --- 各车型炮塔专属外挂（4.4 全面重画） --- */
+        if (sp == 1) {
+            /* MEDIUM：车长塔顶一挺高射机枪 */
+            float cx = tx - ca * rr * 0.22f - sa * rr * 0.38f;
+            float cy = ty - sa * rr * 0.22f + ca * rr * 0.38f;
+            sline(cx, cy, cx + ca * 11.0f, cy + sa * 11.0f, 2.6f, RGB32(14, 14, 16));
+            sline(cx, cy, cx + ca * 10.0f, cy + sa * 10.0f, 1.3f, RGB32(190, 190, 196));
+        } else if (sp == 2) {
+            /* HEAVY：炮塔侧面装甲块 + 尾部工具箱 */
+            float cx = tx - ca * rr * 1.50f, cy = ty - sa * rr * 1.50f;
+            sline(tx - ca * rr * 0.4f - sa * rr * 0.95f, ty - sa * rr * 0.4f + ca * rr * 0.95f,
+                  cx - sa * rr * 0.60f, cy + ca * rr * 0.60f, 3.4f, dark);
+            sline(tx - ca * rr * 0.4f + sa * rr * 0.95f, ty - sa * rr * 0.4f - ca * rr * 0.95f,
+                  cx + sa * rr * 0.60f, cy - ca * rr * 0.60f, 3.4f, dark);
+        } else if (sp == 4) {
+            /* IFV：炮塔一侧反坦克导弹发射盒（红色弹头）+ 两侧烟雾弹发射器 */
+            float bx = tx - sa * rr * 1.05f + ca * rr * 0.15f;
+            float by = ty + ca * rr * 1.05f + sa * rr * 0.15f;
+            sline(bx, by, bx + ca * 15.0f, by + sa * 15.0f, 5.2f, RGB32(14, 14, 16));
+            sline(bx, by, bx + ca * 14.0f, by + sa * 14.0f, 3.8f, RGB32(92, 102, 70));
+            fill_ellipse(bx + ca * 15.0f, by + sa * 15.0f, 2.3f, 2.3f, RGB32(208, 64, 52));
+            {
+                int q;
+                for (q = -1; q <= 1; q += 2) {
+                    float mx = tx + ca * rr * 0.10f - sa * (float)q * rr * 0.78f;
+                    float my = ty + sa * rr * 0.10f + ca * (float)q * rr * 0.78f;
+                    fill_ellipse(mx, my, 2.1f, 2.1f, RGB32(34, 34, 38));
+                    fill_ellipse(mx, my, 1.2f, 1.2f, RGB32(150, 150, 156));
+                }
             }
-        }
-        if (e->spec == CM25_SPEC) {
-            float bx = tx + ca * r * 0.70f, by = ty + sa * r * 0.70f;
-            float ex = tx + ca * (sh->barrel * 0.80f), ey = ty + sa * (sh->barrel * 0.80f);
-            sline(bx, by, ex, ey, sh->barW * 1.75f, RGB32(14, 14, 16));
-            sline(bx, by, ex, ey, sh->barW * 1.45f, shade(body, 0.84f * tint));
-            fill_ellipse(ex, ey, sh->barW * 0.40f, sh->barW * 0.40f, RGB32(205, 62, 52));
+            /* 细机炮管（比默认更细） */
+            sline(tx + ca * rr * 0.8f, ty + sa * rr * 0.8f, tx + ca * sh->barrel, ty + sa * sh->barrel,
+                  1.4f, RGB32(14, 14, 16));
+        } else if (sp == 5) {
+            /* BMPT：双联 30mm 机炮 + 炮塔两侧 4 个导弹发射管 */
+            float off = sh->barW * 2.0f + 1.4f;
+            int q;
+            sline(tx + ca * rr * 0.75f - sa * off, ty + sa * rr * 0.75f + ca * off,
+                  tx + ca * sh->barrel - sa * off, ty + sa * sh->barrel + ca * off, 4.4f, RGB32(12, 12, 14));
+            sline(tx + ca * rr * 0.75f - sa * off, ty + sa * rr * 0.75f + ca * off,
+                  tx + ca * sh->barrel - sa * off, ty + sa * sh->barrel + ca * off, 2.8f, shade(body, 0.78f * tint));
+            for (q = -1; q <= 1; q += 2) {
+                int t2;
+                for (t2 = -1; t2 <= 1; t2 += 2) {
+                    float sx0 = tx - ca * rr * 0.30f - sa * (float)q * rr * 0.98f;
+                    float sy0 = ty - sa * rr * 0.30f + ca * (float)q * rr * 0.98f;
+                    float dx2 = ca * 0.55f - sa * (float)t2 * 0.30f;
+                    float dy2 = sa * 0.55f + ca * (float)t2 * 0.30f;
+                    float ex = sx0 + dx2 * rr * 1.25f, ey = sy0 + dy2 * rr * 1.25f;
+                    sline(sx0, sy0, ex, ey, 4.6f, RGB32(12, 12, 14));
+                    sline(sx0, sy0, ex, ey, 3.0f, RGB32(98, 106, 86));
+                    fill_ellipse(ex, ey, 1.9f, 1.9f, RGB32(216, 70, 56));
+                }
+            }
+        } else if (sp == 6) {
+            /* CM25：车顶小指挥塔 + 双联陶式导弹方盒发射器（红色弹头） */
+            float bx = tx - ca * rr * 0.16f;
+            float by = ty - sa * rr * 0.16f;
+            float ex = bx + ca * (sh->barrel * 0.86f);
+            float ey = by + sa * (sh->barrel * 0.86f);
+            int t2;
+            fill_ellipse(bx, by, rr * 0.66f, rr * 0.66f, lo);
+            fill_ellipse(bx, by, rr * 0.40f, rr * 0.40f, shade(body, 1.08f * tint));
+            for (t2 = -1; t2 <= 1; t2 += 2) {
+                float ox = bx - sa * (float)t2 * 4.8f;
+                float oy = by + ca * (float)t2 * 4.8f;
+                sline(ox - sa * 3.6f, oy + ca * 3.6f, ex - sa * 3.6f, ey + ca * 3.6f, 2.0f, RGB32(12, 12, 14));
+                sline(ox + sa * 3.6f, oy - ca * 3.6f, ex + sa * 3.6f, ey - ca * 3.6f, 2.0f, RGB32(12, 12, 14));
+            }
+            sline(bx, by, ex, ey, 10.4f, RGB32(12, 12, 14));
+            sline(bx, by, ex, ey, 7.8f, RGB32(104, 112, 84));
+            fill_ellipse(ex, ey - 0.0f, 4.4f + ca * 1.4f, 4.4f + sa * 1.4f, RGB32(206, 62, 52));
+            fill_ellipse(ex, ey, 2.0f, 2.0f, RGB32(250, 230, 190));
+        } else if (sp == 7) {
+            /* SPAA：双联高炮 + 顶置旋转雷达 + 炮塔侧面雷达面板 */
+            float off = sh->barW * 1.9f + 1.4f;
+            sline(tx + ca * rr * 0.70f - sa * off, ty + sa * rr * 0.70f + ca * off,
+                  tx + ca * sh->barrel - sa * off, ty + sa * sh->barrel + ca * off, 4.2f, RGB32(12, 12, 14));
+            sline(tx + ca * rr * 0.70f - sa * off, ty + sa * rr * 0.70f + ca * off,
+                  tx + ca * sh->barrel - sa * off, ty + sa * sh->barrel + ca * off, 2.8f, shade(body, 0.76f * tint));
+            {
+                float ra = g_time * 1.8f + e->x * 0.01f;
+                float rx = tx - ca * rr * 0.90f;
+                float ry = ty - sa * rr * 0.90f;
+                sline(rx, ry, rx + cosf(ra) * rr * 0.95f, ry + sinf(ra) * rr * 0.95f, rr * 0.68f, shade(body, 0.66f * tint));
+                sline(rx, ry, rx + cosf(ra) * rr * 0.95f, ry + sinf(ra) * rr * 0.95f, rr * 0.30f, shade(body, 1.18f * tint));
+                fill_ellipse(rx, ry, 2.6f, 2.6f, RGB32(30, 36, 40));
+            }
+            {
+                float dx = tx - ca * rr * 0.10f + sa * rr * 0.92f;
+                float dy = ty - sa * rr * 0.10f - ca * rr * 0.92f;
+                sline(dx - ca * rr * 0.42f, dy - sa * rr * 0.42f, dx + ca * rr * 0.42f, dy + sa * rr * 0.42f,
+                      rr * 0.40f, dark);
+                sline(dx - ca * rr * 0.34f, dy - sa * rr * 0.34f, dx + ca * rr * 0.34f, dy + sa * rr * 0.34f,
+                      rr * 0.16f, RGB32(90, 120, 130));
+            }
         }
     }
 
     /* 挨打闪白 */
     if (e->hurt > 0.0f) {
         float a = clampf(e->hurt / 0.14f, 0.0f, 1.0f) * 0.55f;
-        fill_ellipse_blend(TO_SX(e->x) + g_shakeX, TO_SY(e->y) + g_shakeY,
-                           sh->hl * 0.95f, sh->hw * 1.1f, RGB32(255, 255, 255), a);
+        fill_ellipse_blend(sx, sy, sh->hl * 0.95f, sh->hw * 1.1f, RGB32(255, 255, 255), a);
     }
 }
 
+/* 车身上有血量损失或模块受损时才显示血条和模块格；满血完好时隐藏，画面更干净 */
 static int tank_has_damage(const Entity *e)
 {
     int m;
     if (e->hp < e->maxHp) return 1;
     for (m = 0; m < MOD_COUNT; m++)
-        if (e->modHp[m] < e->modMax[m]) return 1;
+        if (e->modMax[m] > 0.0f && e->modHp[m] < e->modMax[m]) return 1;
     return 0;
 }
 
@@ -3979,6 +4478,34 @@ static void draw_wrecks(void)
 static void draw_bullet(const Entity *e)
 {
     float bx = TO_SX(e->x) + g_shakeX, by = TO_SY(e->y) + g_shakeY;
+
+    /* 4.4 CM25 制导导弹：尾焰 + 光晕 + 弹体 + 尾翼 + 红色导引头 */
+    if (e->missile) {
+        float a = atan2f(e->vy, e->vx);
+        float ca = cosf(a), sa = sinf(a);
+        float sp = lenf(e->vx, e->vy);
+        float fl = 10.0f + clampf(sp * 0.035f, 0.0f, 12.0f);
+        fill_ellipse_blend(bx, by, 16.0f, 16.0f, RGB32(255, 170, 80), 0.22f);
+        /* 尾焰：外橙、中黄、白芯三层 */
+        line_f(bx - ca * 5.0f, by - sa * 5.0f, bx - ca * (5.0f + fl), by - sa * (5.0f + fl), RGB32(255, 120, 50));
+        line_f(bx - ca * 5.0f, by - sa * 5.0f, bx - ca * (5.0f + fl * 0.62f), by - sa * (5.0f + fl * 0.62f), RGB32(255, 206, 110));
+        line_f(bx - ca * 5.0f, by - sa * 5.0f, bx - ca * (5.0f + fl * 0.30f), by - sa * (5.0f + fl * 0.30f), RGB32(255, 250, 230));
+        /* 尾翼 */
+        line_f(bx - ca * 8.0f, by - sa * 8.0f, bx - ca * 11.0f - sa * 4.0f, by - sa * 11.0f + ca * 4.0f, RGB32(40, 44, 40));
+        line_f(bx - ca * 8.0f, by - sa * 8.0f, bx - ca * 11.0f + sa * 4.0f, by - sa * 11.0f - ca * 4.0f, RGB32(40, 44, 40));
+        /* 弹体：黑边 + 军绿本体 + 高光 */
+        sline(bx - ca * 9.0f, by - sa * 9.0f, bx + ca * 8.0f, by + sa * 8.0f, 6.4f, RGB32(12, 12, 14));
+        sline(bx - ca * 9.0f, by - sa * 9.0f, bx + ca * 8.0f, by + sa * 8.0f, 4.6f, RGB32(126, 136, 108));
+        sline(bx - ca * 7.0f, by - sa * 7.0f, bx + ca * 5.0f, by + sa * 5.0f, 1.6f, RGB32(206, 212, 190));
+        /* 导引头：红色尖头 + 亮芯 + 发动机尾火 */
+        fill_ellipse(bx + ca * 9.0f, by + sa * 9.0f, 3.0f, 3.0f, RGB32(206, 60, 50));
+        fill_ellipse(bx + ca * 10.2f, by + sa * 10.2f, 1.4f, 1.4f, RGB32(255, 236, 200));
+        if (sp > 40.0f) {
+            float ph = 0.7f + 0.3f * sinf(g_time * 60.0f + e->x * 0.3f);
+            fill_ellipse(bx - ca * 9.5f, by - sa * 9.5f, 3.4f * ph, 3.0f * ph, RGB32(255, 244, 210));
+        }
+        return;
+    }
 
     /* 航空炸弹：深色小炸弹 + 尾翼 + 地面影子（引信快烧完时中间红点一闪一闪） */
     if (e->bomb) {
@@ -4757,7 +5284,7 @@ static void render_menu(void)
 
     /* 标题（中文走宽字符字体，不然 UTF-8 会乱码） */
     draw_text_w_c(WIN_W / 2, 100, L"嗯...我也不知道起什么名字好", RGB32(235, 244, 255), 1);
-    draw_text_c(WIN_W / 2, 162, "MiniEngine 4.0  -  MODULAR TANKS + AIR COMBAT", COLOR_ACCENT, 0);
+    draw_text_c(WIN_W / 2, 162, "MiniEngine 4.4  -  MODULAR TANKS + SLOW GUIDED MISSILES + AIR COMBAT", COLOR_ACCENT, 0);
 
     /* 三个选项按钮：单机 / 双人 / 空战 */
     for (k = 0; k < 3; k++) {
@@ -5369,10 +5896,10 @@ int main(void)
             Entity *plane = NULL;
 
             /* 8.1 地图数量与尺寸 */
-            printf("地图总数: %d (应为 5)  世界尺寸: %.0f x %.0f (应 >= 3600 x 2400)\n",
+            printf("地图总数: %d (应为 5)  世界尺寸: %.0f x %.0f (应 >= 4900 x 3400)\n",
                    LEVEL_COUNT, g_levels[0].worldW * LEVEL_SCALE, g_levels[0].worldH * LEVEL_SCALE);
             if (LEVEL_COUNT != 5) ok = 0;
-            if (g_levels[0].worldW * LEVEL_SCALE < 3600.0f || g_levels[0].worldH * LEVEL_SCALE < 2400.0f) ok = 0;
+            if (g_levels[0].worldW * LEVEL_SCALE < 4900.0f || g_levels[0].worldH * LEVEL_SCALE < 3400.0f) ok = 0;
 
             /* 8.2 三型新载具（BMPT / CM25 / 防空车） */
             g_gameMode = GM_TANK;
@@ -5944,6 +6471,322 @@ int main(void)
             }
         }
     }
+
+/* ============================================================
+         * 10. 4.4 自检：更大的地图 / 全武器威力上调 / CM25 慢速制导导弹 /
+         *     履带惯性物理（滑行、侧滑、后坐力、空气阻力）/ 8 种载具新外观
+         * ============================================================ */
+        printf("\n===== 10. 4.4 新内容自检 =====\n");
+        {
+            int i10, f10;
+            float ox10, oy10;
+            Entity *pl10;
+
+            srand(2026);
+            g_planeSel = 3; g_gameMode = GM_TANK; g_numPlayers = 1; g_levelIdx = 0; g_menu = 0;
+            memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+            g_mouseDown = 0; g_mousePrev = 0;
+            reset_game();
+            pl10 = g_player;
+
+            /* 10.1 地图尺寸 + 障碍数量 */
+            {
+                int wOk = (g_level->worldW >= 4900.0f && g_level->worldH >= 3400.0f &&
+                           g_wallCount <= MAX_WALLS && g_tuftCount <= MAX_TUFT);
+                printf("10.1 地图[%s]: %.0fx%.0f (4.3 是 2600x1800，要求 >=4900x3400) | 障碍 %d/%d  草丛 %d/%d\n",
+                       g_level->name, g_level->worldW, g_level->worldH,
+                       g_wallCount, MAX_WALLS, g_tuftCount, MAX_TUFT);
+                printf("  %s\n", wOk ? "[PASS] 地图尺寸与障碍数量达标" : "[FAIL] 地图尺寸不达标");
+                if (!wOk) ok = 0;
+            }
+
+            /* 10.2 全武器威力上调（玩家 8 车 / 敌方 8 车 / 6 架飞机的机炮、炸弹、火箭） */
+            {
+                static const float needP[VEHICLE_COUNT]   = { 13.0f, 26.0f, 50.0f, 72.0f, 10.0f, 18.0f, 165.0f, 8.0f };
+                static const float needE[VEHICLE_COUNT]   = { 9.0f, 17.0f, 33.0f, 42.0f, 7.0f, 12.0f, 68.0f, 5.5f };
+                static const float needGun[PLANE_COUNT]   = { 6.5f, 7.5f, 5.0f, 7.5f, 9.0f, 7.5f };
+                static const float needBomb[PLANE_COUNT]  = { 135.0f, 130.0f, 120.0f, 165.0f, 200.0f, 175.0f };
+                static const float needRk[PLANE_COUNT]    = { 70.0f, 65.0f, 60.0f, 75.0f, 105.0f, 80.0f };
+                int wOk = 1, q;
+                for (q = 0; q < VEHICLE_COUNT; q++) {
+                    if (g_playerSpecs[q].damage < needP[q] - 0.01f) wOk = 0;
+                    if (g_specs[q].damage < needE[q] - 0.01f) wOk = 0;
+                }
+                for (q = 0; q < PLANE_COUNT; q++) {
+                    if (g_planes[q].damage < needGun[q] - 0.01f) wOk = 0;
+                    if (g_planes[q].bombDmg < needBomb[q] - 0.01f) wOk = 0;
+                    if (g_planes[q].rocketDmg < needRk[q] - 0.01f) wOk = 0;
+                }
+                printf("10.2 玩家伤害: 轻%.0f 中%.0f 重%.0f 狙%.0f 步战%.0f BMPT%.0f CM25 %.0f 防空%.0f\n",
+                       g_playerSpecs[0].damage, g_playerSpecs[1].damage, g_playerSpecs[2].damage,
+                       g_playerSpecs[3].damage, g_playerSpecs[4].damage, g_playerSpecs[5].damage,
+                       g_playerSpecs[6].damage, g_playerSpecs[7].damage);
+                printf("     敌方伤害: 轻%.0f 中%.0f 重%.0f 狙%.0f 步战%.0f BMPT%.0f CM25 %.0f 防空%.1f\n",
+                       g_specs[0].damage, g_specs[1].damage, g_specs[2].damage, g_specs[3].damage,
+                       g_specs[4].damage, g_specs[5].damage, g_specs[6].damage, g_specs[7].damage);
+                printf("     飞机(机炮/炸弹/火箭): ");
+                for (q = 0; q < PLANE_COUNT; q++)
+                    printf("%s %.1f/%.0f/%.0f  ", g_planes[q].name, g_planes[q].damage,
+                           g_planes[q].bombDmg, g_planes[q].rocketDmg);
+                printf("\n");
+                printf("  %s\n", wOk ? "[PASS] 全部武器威力高于 4.3 数值表" : "[FAIL] 有武器伤害没达到 4.4 数值");
+                if (!wOk) ok = 0;
+
+                /* CM25 导弹速度：玩家 230、敌方 215，都明显慢于 4.3（原 520/400） */
+                {
+                    int sOk = (g_playerSpecs[CM25_SPEC].bulletSpeed <= 260.0f &&
+                               g_specs[CM25_SPEC].bulletSpeed <= 260.0f &&
+                               g_playerSpecs[CM25_SPEC].bulletSpeed < 300.0f);
+                    printf("10.2b CM25 导弹初速: 玩家 %.0f 敌方 %.0f (上限 260，4.3 是 400+)  %s\n",
+                           g_playerSpecs[CM25_SPEC].bulletSpeed, g_specs[CM25_SPEC].bulletSpeed,
+                           sOk ? "[PASS]" : "[FAIL]");
+                    if (!sOk) ok = 0;
+                }
+            }
+
+            /* 10.3 CM25 导弹端到端：故意打偏 → 准星牵着拐弯 → 命中大爆炸 + 高伤害 */
+            {
+                Entity *dummy = NULL, *msl = NULL;
+                float hpBefore = 0.0f, sp0 = 0.0f, maxSp = 0.0f, ang0 = 0.0f, angMax = 0.0f;
+                int frames = 0, hit = 0, turnedOk = 0, accelOk = 0, capOk = 0, dmgOk = 0;
+                int gy, gx, s;
+                ox10 = -1.0f; oy10 = -1.0f;
+                /* 找一条横向 560 像素内没有任何障碍物的空跑道（导弹走这条线不会被树/楼挡住） */
+                for (gy = 200; gy < (int)g_level->worldH - 200 && ox10 < 0.0f; gy += 60) {
+                    for (gx = 200; gx < (int)g_level->worldW - 760 && ox10 < 0.0f; gx += 60) {
+                        int good = 1;
+                        for (s = 0; s <= 560; s += 14) {
+                            float fx = (float)gx + (float)s, fy = (float)gy;
+                            if (point_in_wall(fx, fy) || point_in_wall(fx, fy + 34.0f) || point_in_wall(fx, fy - 34.0f)) { good = 0; break; }
+                        }
+                        if (good) { ox10 = (float)gx; oy10 = (float)gy; }
+                    }
+                }
+                if (ox10 < 0.0f) { printf("  [FAIL] 地图上找不到 560 像素的空跑道\n"); ok = 0; }
+
+                player_switch_vehicle(CM25_SPEC);
+                pl10 = g_player;
+                printf("10.3 换了 CM25: 玩家车型=%d 伤害=%.0f 初速=%.0f 冷却=%.2fs\n",
+                       pl10 ? pl10->spec : -1, g_playerSpecs[CM25_SPEC].damage,
+                       g_playerSpecs[CM25_SPEC].bulletSpeed, g_playerSpecs[CM25_SPEC].fireCd);
+
+                /* 冻结所有 AI，只留一辆敌车当固定靶 */
+                for (i10 = 0; i10 < MAX_ENTITIES; i10++) {
+                    Entity *e = &g_ent[i10];
+                    if (!e->active || e == pl10) continue;
+                    if (e->type == T_TANK && !dummy) dummy = e;
+                    else e->active = 0;
+                }
+                if (ox10 >= 0.0f && dummy && pl10) {
+                    dummy->update = NULL; dummy->vx = dummy->vy = 0.0f;
+                    dummy->type = T_TANK; dummy->active = 1; dummy->team = 1;
+                    dummy->x = ox10 + 300.0f; dummy->y = oy10 + 40.0f;
+                    dummy->r = g_specs[dummy->spec].radius;
+                    dummy->hp = dummy->maxHp = 4000;
+                    dummy->hurt = 0.0f;
+                    hpBefore = (float)dummy->hp;
+
+                    pl10->x = ox10; pl10->y = oy10;
+                    pl10->r = g_specs[pl10->spec].radius;
+                    pl10->vx = pl10->vy = 0.0f; pl10->heading = 0.0f; pl10->aim = 0.0f;
+                    pl10->cooldown = 0.0f;
+                    pl10->modHp[MOD_GUN] = pl10->modMax[MOD_GUN];
+                    pl10->modHp[MOD_AMMO] = pl10->modMax[MOD_AMMO];
+                    g_camX = clampf(ox10 - 380.0f, 0.0f, g_level->worldW - WIN_W);
+                    g_camY = clampf(oy10 - 350.0f, 0.0f, g_level->worldH - WIN_H);
+
+                    /* 第一枪故意瞄偏：鼠标点在靶子左上方向（和靶子方向差 0.7 弧度以上） */
+                    g_mouseX = (int)(ox10 + 120.0f - g_camX);
+                    g_mouseY = (int)(oy10 - 150.0f - g_camY);
+                    g_mouseDown = 1; g_mousePrev = 0;
+                    engine_frame(FIXED_DT);
+                    g_mouseDown = 0; g_mousePrev = 0;
+
+                    for (i10 = 0; i10 < MAX_ENTITIES; i10++) {
+                        Entity *e = &g_ent[i10];
+                        if (e->active && e->type == T_BULLET && e->missile && e->team == 0) { msl = e; break; }
+                    }
+                    if (msl) {
+                        ang0 = atan2f(msl->vy, msl->vx);
+                        angMax = ang0;
+                        sp0 = lenf(msl->vx, msl->vy);
+                        maxSp = sp0;
+                    }
+                    /* 之后每一帧准星都钉在靶子身上：导弹应该被准星牵着拐过去 */
+                    for (f10 = 0; f10 < 480 && msl; f10++) {
+                        Entity *cur = NULL;
+                        if (!msl->active) break;
+                        g_mouseX = (int)(dummy->x - g_camX);
+                        g_mouseY = (int)(dummy->y - g_camY);
+                        g_mouseDown = 0; g_mousePrev = 0;
+                        engine_frame(FIXED_DT);
+                        frames++;
+                        for (i10 = 0; i10 < MAX_ENTITIES; i10++) {
+                            Entity *e = &g_ent[i10];
+                            if (e->active && e->type == T_BULLET && e->missile && e->team == 0) { cur = e; break; }
+                        }
+                        if (!cur) break;
+                        {
+                            float sp = lenf(cur->vx, cur->vy);
+                            float an = atan2f(cur->vy, cur->vx);
+                            float d0 = fabsf(angMax - ang0), d1 = fabsf(an - ang0);
+                            if (sp > maxSp) maxSp = sp;
+                            if (d1 > d0) angMax = an;
+                        }
+                    }
+                    hit = (dummy->hp < dummy->maxHp) ? 1 : 0;
+                    turnedOk = (fabsf(angMax - ang0) > 0.30f);
+                    accelOk = (sp0 > 0.0f && maxSp > sp0 + 2.0f);
+                    capOk = (maxSp <= g_playerSpecs[CM25_SPEC].bulletSpeed * 1.45f * 1.02f);
+                    dmgOk = (hit && hpBefore - (float)dummy->hp >= 140.0f);
+                    printf("      发射出导弹=%s 初速%.0f → 最高速%.0f (封顶%.0f) 转向角%.2f→%.2f rad 飞了%d帧\n",
+                           msl ? "YES" : "NO", sp0, maxSp, g_playerSpecs[CM25_SPEC].bulletSpeed * 1.45f,
+                           ang0, angMax, frames);
+                    printf("      靶车血量 %.0f → %.0f (掉 %.0f)  %s %s %s %s\n",
+                           hpBefore, (float)dummy->hp, hpBefore - (float)dummy->hp,
+                           turnedOk ? "[拐弯PASS]" : "[拐弯FAIL]",
+                           accelOk ? "[加速PASS]" : "[加速FAIL]",
+                           capOk ? "[限速PASS]" : "[限速FAIL]",
+                           dmgOk ? "[威力PASS]" : "[威力FAIL]");
+                    if (!msl || !turnedOk || !accelOk || !capOk || !dmgOk) ok = 0;
+                }
+            }
+
+            /* 10.4 履带惯性物理：加速 → 松手滑行减速 / 转向时车体先转、速度还带着惯性侧滑 / 开炮后坐力 / 子弹空气阻力 */
+            {
+                float spA, spB, vxBefore, sp0b, spBul;
+                Entity *bul = NULL;
+                srand(2026);
+                g_planeSel = 3; g_gameMode = GM_TANK; g_numPlayers = 1; g_levelIdx = 0; g_menu = 0;
+                memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                g_mouseDown = 0; g_mousePrev = 0;
+                reset_game();
+                pl10 = g_player;
+                for (i10 = 0; i10 < MAX_ENTITIES; i10++) {
+                    Entity *e = &g_ent[i10];
+                    if (!e->active || e == pl10) continue;
+                    e->update = NULL; e->vx = e->vy = 0.0f;
+                    e->x = g_level->worldW - 40.0f; e->y = g_level->worldH - 40.0f;   /* 全部挪到地图右下角停着，别挡在测试跑道上 */
+                }
+                /* 把玩家放到 10.3 找到的空跑道起点，朝右 */
+                if (ox10 >= 0.0f && pl10) {
+                    pl10->x = ox10; pl10->y = oy10; pl10->vx = pl10->vy = 0.0f;
+                    pl10->heading = 0.0f; pl10->aim = 0.0f; pl10->cooldown = 0.0f;
+                    pl10->modHp[MOD_ENGINE] = pl10->modMax[MOD_ENGINE];
+                    pl10->modHp[MOD_TRACKS] = pl10->modMax[MOD_TRACKS];
+                    pl10->modHp[MOD_GUN] = pl10->modMax[MOD_GUN];
+                    g_camX = clampf(ox10 - 380.0f, 0.0f, g_level->worldW - WIN_W);
+                    g_camY = clampf(oy10 - 350.0f, 0.0f, g_level->worldH - WIN_H);
+                    g_mouseX = (int)(pl10->x + 200.0f - g_camX);
+                    g_mouseY = (int)(pl10->y - g_camY);
+
+                    /* A) 按住 D 1.2 秒加速 */
+                    g_key['D'] = 1; g_keyPrev['D'] = 0;
+                    for (f10 = 0; f10 < 72; f10++) { g_keyPrev['D'] = g_key['D']; engine_frame(FIXED_DT); }
+                    spA = lenf(pl10->vx, pl10->vy);
+                    /* B) 松手 0.5 秒：滑行减速（不是急刹） */
+                    g_key['D'] = 0; g_key['A'] = 0; g_key['W'] = 0; g_key['S'] = 0;
+                    for (f10 = 0; f10 < 30; f10++) engine_frame(FIXED_DT);
+                    spB = lenf(pl10->vx, pl10->vy);
+                    printf("10.4a 滑行制动: 油门1.2s后 %.0f px/s → 松手0.5s后 %.0f px/s (留 %.0f%%，不是瞬间停死)\n",
+                           spA, spB, spA > 1.0f ? spB / spA * 100.0f : 0.0f);
+                    if (!(spA > 60.0f && spB < spA * 0.68f && spB > spA * 0.15f)) { printf("  [FAIL] 滑行减速不正常\n"); ok = 0; }
+                    else printf("  [PASS] 有惯性滑行，松手逐渐减速\n");
+
+                    /* C) 还在往右滑时按 W 掉头：车体先转、车还带着向右的惯性（侧滑/履带抓地） */
+                    {
+                        float vxB, hdB, vxC, hdC;
+                        g_key['W'] = 1; g_keyPrev['W'] = 0;
+                        for (f10 = 0; f10 < 10; f10++) engine_frame(FIXED_DT);
+                        hdB = pl10->heading; vxB = pl10->vx;
+                        for (f10 = 0; f10 < 40; f10++) engine_frame(FIXED_DT);
+                        hdC = pl10->heading; vxC = pl10->vx;
+                        printf("10.4b 转向惯性: 按W 10帧 车头 %.2f rad、vx 还 %.0f | 50帧 车头 %.2f rad、vx %.0f\n",
+                               hdB, vxB, hdC, vxC);
+                        if (!(hdB < -0.10f && vxB > 30.0f && hdC < -0.9f)) { printf("  [FAIL] 转向惯性/侧滑不正常\n"); ok = 0; }
+                        else printf("  [PASS] 车体转向有过程，速度不会瞬间跟着车头掉头（侧滑抓地）\n");
+                        g_key['W'] = 0;
+                    }
+
+                    /* D) 开炮后坐力 + 子弹空气阻力 */
+                    pl10->vx = pl10->vy = 0.0f; pl10->heading = 0.0f; pl10->aim = 0.0f; pl10->cooldown = 0.0f;
+                    pl10->x = ox10; pl10->y = oy10;
+                    g_key['D'] = 0; g_key['W'] = 0;
+                    g_mouseX = (int)(pl10->x + 220.0f - g_camX);
+                    g_mouseY = (int)(pl10->y - g_camY);
+                    vxBefore = pl10->vx;
+                    g_mouseDown = 1; g_mousePrev = 0;
+                    engine_frame(FIXED_DT);
+                    g_mouseDown = 0; g_mousePrev = 0;
+                    printf("10.4c 后坐力: 开炮前 vx=%.1f → 开炮后 vx=%.1f (往后退了 %.1f)\n",
+                           vxBefore, pl10->vx, vxBefore - pl10->vx);
+                    if (!(pl10->vx < vxBefore - 5.0f)) { printf("  [FAIL] 没有后坐力\n"); ok = 0; }
+                    else printf("  [PASS] 开炮把车往后顶了一下\n");
+
+                    for (i10 = 0; i10 < MAX_ENTITIES; i10++) {
+                        Entity *e = &g_ent[i10];
+                        if (e->active && e->type == T_BULLET && e->team == 0 && !e->missile) { bul = e; break; }
+                    }
+                    if (bul) {
+                        sp0b = lenf(bul->vx, bul->vy);
+                        spBul = sp0b;
+                        for (f10 = 0; f10 < 24 && bul->active; f10++) {
+                            engine_frame(FIXED_DT);
+                            if (bul->active) spBul = lenf(bul->vx, bul->vy);
+                        }
+                        printf("10.4d 子弹空气阻力: 初速 %.0f → 飞 0.4 秒后 %.0f (掉了 %.0f%%) 子弹还活着=%s\n",
+                               sp0b, spBul, sp0b > 1.0f ? (1.0f - spBul / sp0b) * 100.0f : 0.0f,
+                               bul->active ? "YES" : "NO");
+                        if (!(bul->active && spBul < sp0b * 0.90f && spBul > sp0b * 0.60f)) {
+                            printf("  [FAIL] 子弹空气阻力不正常\n"); ok = 0;
+                        } else {
+                            printf("  [PASS] 子弹一路减速（越远越慢，要多给提前量）\n");
+                        }
+                    } else {
+                        printf("  [FAIL] 没找到刚发射的子弹\n"); ok = 0;
+                    }
+                }
+            }
+
+            /* 10.5 八种载具外观列队截图（4.4 每种车都重画了：履带随里程滚动、炮塔和车体细节各不相同） */
+            {
+                int i11, col, row;
+                srand(2026);
+                g_planeSel = 3; g_gameMode = GM_TANK; g_numPlayers = 1; g_levelIdx = 0; g_menu = 0;
+                reset_game();
+                for (i11 = 0; i11 < MAX_ENTITIES; i11++) g_ent[i11].active = 0;
+                for (i11 = 0; i11 < MAX_PLAYERS; i11++) g_players[i11] = NULL;
+                g_player = NULL;
+                g_camX = 0.0f; g_camY = 0.0f;
+                g_shake = 0.0f; g_shakeX = g_shakeY = 0.0f;
+                draw_ground();
+                draw_walls();
+                for (i11 = 0; i11 < VEHICLE_COUNT; i11++) {
+                    Entity t11;
+                    float cx, cy;
+                    memset(&t11, 0, sizeof(t11));
+                    col = i11 % 4; row = i11 / 4;
+                    cx = 160.0f + (float)col * 265.0f;
+                    cy = 215.0f + (float)row * 265.0f;
+                    t11.active = 1; t11.type = T_TANK; t11.spec = i11; t11.team = 1;
+                    t11.x = g_camX + cx; t11.y = g_camY + cy;
+                    t11.heading = -0.42f; t11.aim = 0.38f;
+                    t11.odo = 30.0f + (float)i11 * 23.0f;
+                    draw_tank_body(&t11, &g_shape[i11], g_specs[i11].body, g_specs[i11].trim, 1.0f);
+                    draw_text_c((int)cx, (int)cy + (int)g_shape[i11].hl + 44, g_specs[i11].name, COLOR_TEXT, 0);
+                }
+                draw_text_c(WIN_W / 2, 22, "MiniEngine 4.4  -  8 VEHICLES REDRAWN", COLOR_ACCENT, 1);
+                draw_text_c(WIN_W / 2, WIN_H - 30, "LIGHT / MEDIUM / HEAVY / SNIPER / IFV / BMPT / CM25 / SPAA - tracks roll with mileage", COLOR_DIM, 0);
+                save_bmp("selftest_vehicles.bmp");
+                printf("10.5 8 种载具列队截图已保存: selftest_vehicles.bmp\n");
+            }
+
+            g_planeSel = 3; g_gameMode = GM_TANK; g_numPlayers = 1; g_levelIdx = 0; g_menu = 0;
+            srand(2026);
+            memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+            g_mouseDown = 0; g_mousePrev = 0;
+            reset_game();
+        }
 
     printf("%s\n", ok ? "SELFTEST OK" : "SELFTEST FAILED");
 
