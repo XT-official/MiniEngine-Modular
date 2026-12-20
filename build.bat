@@ -45,5 +45,5 @@ if errorlevel 1 (
 
 echo.
 echo All good. Double click game_engine.exe to play.
-echo Selftest frames saved as selftest_map1..3.bmp, selftest_modules.bmp, selftest_menu.bmp, selftest_2p.bmp
+echo Selftest frames saved as selftest_map1..3.bmp, selftest_modules.bmp, selftest_menu.bmp, selftest_2p.bmp, selftest_fx.bmp
 pause

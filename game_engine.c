@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <stdarg.h>
 #include <math.h>
 #include <time.h>
 
@@ -41,6 +42,8 @@
 #define WIN_H            700
 #define MAX_ENTITIES     512
 #define MAX_PARTICLES    2048
+#define MAX_RINGS        32         /* 冲击波 / 水波光环数量上限 */
+#define MAX_FLOATS       48         /* 飘字（伤害数字、击杀加分）上限 */
 #define MAX_WALLS        200
 #define MAX_WRECKS       16
 #define MAX_TUFT         560
@@ -582,6 +585,7 @@ struct Entity {
     float     muzzle;        /* 炮口火光剩余时间 */
     float     smokeAcc;      /* 冒烟累计器 */
     float     dustAcc;       /* 扬尘累计器 */
+    float     engSmokeAcc;   /* 发动机损坏后冒黑烟的累计器 */
     float     blockT;        /* 被墙挡住的剩余"沿墙滑"时间 */
 
     /* ---- 模块化损伤 ---- */
@@ -692,6 +696,95 @@ static void par_update(float dt)
         p->vy *= (1.0f - 1.6f * dt);
         p->x  += p->vx * dt;
         p->y  += p->vy * dt;
+    }
+}
+
+/* ---------- 7.1 冲击波光环 + 飘字（4.1 特效） ---------- */
+
+typedef struct {
+    int      active;
+    float    x, y;
+    float    r0, r1;          /* 起始半径 → 结束半径 */
+    float    life, maxLife;
+    float    width;           /* 光环厚度（像素） */
+    unsigned color;
+} Ring;
+
+static Ring g_ring[MAX_RINGS];
+
+static void ring_clear(void) { memset(g_ring, 0, sizeof(g_ring)); }
+
+static void ring_spawn(float x, float y, float r0, float r1, float life, unsigned color, float width)
+{
+    int i, slot = -1;
+    for (i = 0; i < MAX_RINGS; i++) if (!g_ring[i].active) { slot = i; break; }
+    if (slot < 0) {
+        float best = 1e9f;
+        slot = 0;
+        for (i = 0; i < MAX_RINGS; i++)
+            if (g_ring[i].life < best) { best = g_ring[i].life; slot = i; }
+    }
+    g_ring[slot].active  = 1;
+    g_ring[slot].x = x; g_ring[slot].y = y;
+    g_ring[slot].r0 = r0; g_ring[slot].r1 = r1;
+    g_ring[slot].life = g_ring[slot].maxLife = life;
+    g_ring[slot].width = width;
+    g_ring[slot].color = color;
+}
+
+static void ring_update(float dt)
+{
+    int i;
+    for (i = 0; i < MAX_RINGS; i++) {
+        if (!g_ring[i].active) continue;
+        g_ring[i].life -= dt;
+        if (g_ring[i].life <= 0.0f) g_ring[i].active = 0;
+    }
+}
+
+typedef struct {
+    int      active;
+    float    x, y;
+    float    life, maxLife;
+    unsigned color;
+    int      big;
+    char     text[24];
+} FloatText;
+
+static FloatText g_flt[MAX_FLOATS];
+
+static void float_clear(void) { memset(g_flt, 0, sizeof(g_flt)); }
+
+static void float_text_spawn(float x, float y, unsigned color, int big, const char *fmt, ...)
+{
+    int i, slot = -1;
+    va_list ap;
+    for (i = 0; i < MAX_FLOATS; i++) if (!g_flt[i].active) { slot = i; break; }
+    if (slot < 0) {
+        float best = 1e9f;
+        slot = 0;
+        for (i = 0; i < MAX_FLOATS; i++)
+            if (g_flt[i].life < best) { best = g_flt[i].life; slot = i; }
+    }
+    g_flt[slot].active = 1;
+    g_flt[slot].x = x; g_flt[slot].y = y;
+    g_flt[slot].life = g_flt[slot].maxLife = big ? 0.95f : 0.6f;
+    g_flt[slot].color = color;
+    g_flt[slot].big = big;
+    va_start(ap, fmt);
+    vsnprintf(g_flt[slot].text, sizeof(g_flt[slot].text), fmt, ap);
+    va_end(ap);
+}
+
+static void float_update(float dt)
+{
+    int i;
+    for (i = 0; i < MAX_FLOATS; i++) {
+        FloatText *f = &g_flt[i];
+        if (!f->active) continue;
+        f->life -= dt;
+        f->y -= 34.0f * dt;            /* 往上飘 */
+        if (f->life <= 0.0f) f->active = 0;
     }
 }
 
@@ -1279,10 +1372,80 @@ static void wreck_clear(void)
 
 static void explode(float x, float y, unsigned color, int n, float speed, float shake)
 {
+    int i;
     burst(x, y, n, color, speed);
     burst(x, y, n / 3, RGB32(255, 240, 200), speed * 1.4f);
     burst(x, y, n / 2, RGB32(70, 66, 62), speed * 0.6f);
+
+    /* 火球核心：一团亮橙色光斑 + 白芯，慢慢散开 */
+    par_spawn_g(x, y, 0.0f, 0.0f, 0.30f, 18.0f + (float)n * 0.45f, RGB32(255, 168, 70), 0.0f);
+    par_spawn_g(x, y, 0.0f, 0.0f, 0.24f, 11.0f + (float)n * 0.28f, RGB32(255, 205, 120), 0.0f);
+    par_spawn_g(x, y, 0.0f, 0.0f, 0.18f,  9.0f + (float)n * 0.22f, RGB32(255, 244, 214), 0.0f);
+
+    /* 爆炸火星：又快又亮，带一点下落 */
+    for (i = 0; i < n / 2; i++) {
+        float a = randf_range(0.0f, 2.0f * PI_F);
+        float s = randf_range(speed * 0.7f, speed * 1.9f);
+        par_spawn_g(x, y, cosf(a) * s, sinf(a) * s,
+                    randf_range(0.25f, 0.55f), randf_range(1.2f, 2.2f),
+                    (i & 1) ? RGB32(255, 236, 170) : RGB32(255, 150, 60), 90.0f);
+    }
+
+    /* 碎片：大块深色，飞得慢、掉得快 */
+    for (i = 0; i < n / 4; i++) {
+        float a = randf_range(0.0f, 2.0f * PI_F);
+        float s = randf_range(speed * 0.3f, speed * 0.9f);
+        par_spawn_g(x, y, cosf(a) * s, sinf(a) * s,
+                    randf_range(0.6f, 1.1f), randf_range(2.2f, 4.4f),
+                    (i & 1) ? RGB32(52, 48, 44) : RGB32(30, 26, 24), 520.0f);
+    }
+
+    /* 冲击波光环：外圈橙色；大爆炸再加白芯圈和更大的外圈 */
+    ring_spawn(x, y, 6.0f, speed * 0.40f + 30.0f, 0.42f, RGB32(255, 200, 120), 4.0f);
+    if (n >= 30) {
+        ring_spawn(x, y,  2.0f, speed * 0.30f, 0.30f, RGB32(255, 255, 240), 3.0f);
+        ring_spawn(x, y, 10.0f, speed * 0.62f, 0.55f, RGB32(255, 130, 60), 5.0f);
+    }
     if (shake > g_shake) g_shake = shake;
+}
+
+/* 开火炮口特效：小冲击波 + 炮口烟 + 前喷火星 */
+static void muzzle_fx(float x, float y, float ang, float size)
+{
+    float ca = cosf(ang), sa = sinf(ang);
+    int i;
+    ring_spawn(x + ca * 6.0f, y + sa * 6.0f, 3.0f, 16.0f + size * 14.0f, 0.14f,
+               RGB32(255, 228, 156), 2.4f);
+    /* 炮口烟：几团灰白烟往前飘、慢慢变淡 */
+    for (i = 0; i < 3; i++) {
+        float a = ang + randf_range(-0.38f, 0.38f);
+        float s = randf_range(60.0f, 150.0f);
+        par_spawn_g(x + ca * 10.0f, y + sa * 10.0f, cosf(a) * s, sinf(a) * s,
+                    randf_range(0.35f, 0.7f), randf_range(3.0f, 5.0f),
+                    RGB32(150, 146, 140), -30.0f);
+    }
+    /* 向前喷的火星 */
+    for (i = 0; i < 4; i++) {
+        float a = ang + randf_range(-0.22f, 0.22f);
+        float s = randf_range(260.0f, 540.0f);
+        par_spawn_g(x, y, cosf(a) * s, sinf(a) * s,
+                    randf_range(0.10f, 0.22f), randf_range(1.2f, 2.2f),
+                    (i & 1) ? RGB32(255, 244, 190) : RGB32(255, 190, 90), 0.0f);
+    }
+}
+
+/* 炮弹命中的火花和冲击环 */
+static void impact_fx(float x, float y, unsigned color, int heavy)
+{
+    int i, n = heavy ? 12 : 7;
+    ring_spawn(x, y, 2.0f, heavy ? 32.0f : 18.0f, 0.22f, color, 2.0f);
+    for (i = 0; i < n; i++) {
+        float a = randf_range(0.0f, 2.0f * PI_F);
+        float s = randf_range(160.0f, heavy ? 620.0f : 420.0f);
+        par_spawn_g(x, y, cosf(a) * s, sinf(a) * s,
+                    randf_range(0.12f, 0.34f), randf_range(1.2f, 2.6f),
+                    (i & 1) ? color : RGB32(255, 246, 210), 120.0f);
+    }
 }
 
 /* ---------- 9.1b 模块化损伤系统 ---------- */
@@ -1447,6 +1610,25 @@ static void modules_update(Entity *e, float dt)
         }
     }
     if (e->noticeT > 0.0f) e->noticeT -= dt;
+
+    /* 发动机被打坏：车尾一直冒黑烟，偶尔冒火星 */
+    if (e->active && e->modMax[MOD_ENGINE] > 0.0f && e->modHp[MOD_ENGINE] <= 0.0f) {
+        e->engSmokeAcc += dt * 16.0f;
+        while (e->engSmokeAcc > 1.0f) {
+            float back = e->heading + PI_F + randf_range(-0.4f, 0.4f);
+            float bx = e->x + cosf(back) * e->r * 0.85f;
+            float by = e->y + sinf(back) * e->r * 0.85f;
+            e->engSmokeAcc -= 1.0f;
+            par_spawn_g(bx, by, cosf(back) * randf_range(20.0f, 60.0f),
+                        sinf(back) * randf_range(20.0f, 60.0f),
+                        randf_range(0.6f, 1.2f), randf_range(4.0f, 7.0f),
+                        (randf() < 0.30f) ? RGB32(64, 62, 60) : RGB32(38, 36, 36), -42.0f);
+            if (randf() < 0.25f)
+                par_spawn_g(bx, by, randf_range(-90.0f, 90.0f), randf_range(-120.0f, 20.0f),
+                            randf_range(0.2f, 0.45f), randf_range(1.2f, 2.0f),
+                            RGB32(255, 170, 70), 160.0f);
+        }
+    }
 }
 
 /* ---------- 9.2 玩家 ---------- */
@@ -1562,6 +1744,9 @@ static void upd_player(Entity *e, float dt)
             }
             e->cooldown = ps->fireCd;
             e->muzzle = 0.07f;
+            muzzle_fx(e->x + cosf(e->aim) * (e->r + 18.0f),
+                      e->y + sinf(e->aim) * (e->r + 18.0f),
+                      e->aim, g_shape[e->spec].barW * 0.16f);
             if (g_shake < 2.5f) g_shake = 2.5f;
         }
     }
@@ -1637,6 +1822,8 @@ static void destroy_tank_scored(Entity *t, int detonated)
     sp = &g_specs[t->spec];
     g_score += sp->score;
     g_kills++;
+    /* 击杀飘字：金色大号 "+分数" 往上飘 */
+    float_text_spawn(t->x, t->y - 30.0f, RGB32(255, 232, 130), 1, "+%d", sp->score);
     explode(t->x, t->y, sp->body, detonated ? 50 : 34,
             detonated ? 560.0f : 440.0f, detonated ? 14.0f : 8.0f);
     g_flash = detonated ? 0.30f : 0.18f;
@@ -1653,6 +1840,9 @@ static void damage_tank(Entity *t, float dmg, float hx, float hy)
         destroy_tank_scored(t, 0);
         return;
     }
+    /* 伤害飘字：打在敌人身上冒一个小号 "-伤害" */
+    float_text_spawn(t->x + randf_range(-10.0f, 10.0f), t->y - 24.0f,
+                     RGB32(255, 240, 200), 0, "-%d", (int)dmg);
     module_on_hit(t, dmg, hx, hy);
     if (!t->active) return;                 /* 弹药架殉爆可能已经把它带走了 */
     if (t->hp <= 0) destroy_tank_scored(t, 0);
@@ -1677,10 +1867,15 @@ static void upd_bullet(Entity *e, float dt)
     if (kind >= 0) {
         if (kind == K_WATER) {
             burst(e->x, e->y, 7, RGB32(150, 210, 240), 190.0f);
+            /* 水花涟漪：两圈慢慢扩散的光环 */
+            ring_spawn(e->x, e->y, 2.0f, 30.0f, 0.40f, RGB32(170, 220, 245), 2.2f);
+            ring_spawn(e->x, e->y, 1.0f, 16.0f, 0.55f, RGB32(210, 235, 250), 1.6f);
         } else if (kind == K_TREE) {
             burst(e->x, e->y, 6, RGB32(70, 120, 60), 160.0f);
+            impact_fx(e->x, e->y, RGB32(120, 190, 100), 0);
         } else {
             burst(e->x, e->y, 5, e->color, 150.0f);
+            impact_fx(e->x, e->y, RGB32(255, 220, 150), 0);
         }
         kill(e);
         return;
@@ -1693,6 +1888,7 @@ static void upd_bullet(Entity *e, float dt)
             if (!circles_hit(e, t)) continue;
             kill(e);
             burst(t->x, t->y, 10, COLOR_BULLET, 250.0f);
+            impact_fx(e->x, e->y, RGB32(255, 190, 100), 0);
             damage_tank(t, e->damage, e->x, e->y);
             return;
         }
@@ -1704,6 +1900,7 @@ static void upd_bullet(Entity *e, float dt)
             if (circles_hit(e, p)) {
                 kill(e);
                 burst(p->x, p->y, 11, RGB32(255, 140, 120), 270.0f);
+                impact_fx(e->x, e->y, RGB32(255, 140, 100), 0);
                 damage_player(p, e->damage, e->x, e->y);
                 return;
             }
@@ -1873,6 +2070,9 @@ static void upd_tank(Entity *e, float dt)
             }
             e->cooldown = sp->fireCd * randf_range(0.85f, 1.15f);
             e->muzzle = 0.07f;
+            muzzle_fx(e->x + cosf(e->aim) * (e->r + 18.0f),
+                      e->y + sinf(e->aim) * (e->r + 18.0f),
+                      e->aim, g_shape[e->spec].barW * 0.16f);
             if (g_shake < 1.2f) g_shake = 1.2f;
         }
     }
@@ -1921,6 +2121,8 @@ static void reset_game(void)
 
     ents_clear();
     par_clear();
+    ring_clear();
+    float_clear();
     wreck_clear();
     build_world();
 
@@ -2081,6 +2283,8 @@ static void update_all(float dt)
     }
 
     par_update(dt);
+    ring_update(dt);
+    float_update(dt);
 
     /* 残骸冒烟 */
     for (i = 0; i < MAX_WRECKS; i++) {
@@ -2530,12 +2734,23 @@ static void draw_tank_body(const Entity *e, const TankShape *sh, unsigned body, 
             }
         }
 
-        /* 炮口火光 */
+        /* 炮口火光：外层橙光 + 中层黄光 + 白芯 + 十字星芒，随炮口剩余时间收缩 */
         if (e->muzzle > 0.0f) {
+            float mf = clampf(e->muzzle / 0.07f, 0.0f, 1.0f);
             float mx = tx + ca * (sh->barrel + 4.0f);
             float my = ty + sa * (sh->barrel + 4.0f);
-            fill_ellipse_blend(mx, my, 16.0f, 12.0f, RGB32(255, 214, 120), 0.85f);
-            fill_ellipse(mx, my, 7.0f, 6.0f, RGB32(255, 250, 220));
+            float fs = 0.80f + 0.20f * sinf(g_time * 90.0f + e->x);
+            float gr = (13.0f + sh->barW * 1.6f) * fs * (0.55f + 0.45f * mf);
+            int k3;
+            fill_ellipse_blend(mx, my, gr * 1.55f, gr * 1.18f, RGB32(255, 150, 60), 0.40f * mf);
+            fill_ellipse_blend(mx, my, gr, gr * 0.82f, RGB32(255, 214, 120), 0.85f * mf);
+            fill_ellipse(mx, my, gr * 0.42f, gr * 0.36f, RGB32(255, 250, 225));
+            for (k3 = 0; k3 < 3; k3++) {
+                float a = e->aim + ((k3 == 0) ? 0.0f : (k3 == 1 ? 0.55f : -0.55f));
+                float len = gr * ((k3 == 0) ? 2.15f : 1.25f);
+                line_f(mx, my, mx + cosf(a) * len, my + sinf(a) * len,
+                       (k3 == 0) ? RGB32(255, 250, 215) : RGB32(255, 205, 120));
+            }
         }
     }
 
@@ -2637,10 +2852,76 @@ static void draw_wrecks(void)
 static void draw_bullet(const Entity *e)
 {
     float bx = TO_SX(e->x) + g_shakeX, by = TO_SY(e->y) + g_shakeY;
-    /* 曳光：一条逐渐变细的尾巴 */
-    line_f(bx, by, bx - e->vx * 0.014f, by - e->vy * 0.014f, shade(e->color, 0.55f));
+    /* 外层光晕 */
+    fill_ellipse_blend(bx, by, e->r * 2.6f, e->r * 2.6f, e->color, 0.22f);
+    /* 曳光：三层逐渐变细的尾巴（外暗、中亮、芯最亮） */
+    line_f(bx, by, bx - e->vx * 0.022f, by - e->vy * 0.022f, shade(e->color, 0.32f));
+    line_f(bx, by, bx - e->vx * 0.014f, by - e->vy * 0.014f, shade(e->color, 0.60f));
     line_f(bx, by, bx - e->vx * 0.008f, by - e->vy * 0.008f, e->color);
-    fill_ellipse(bx, by, e->r, e->r, RGB32(255, 250, 230));
+    fill_ellipse(bx, by, e->r + 1.0f, e->r + 1.0f, RGB32(255, 236, 170));
+    fill_ellipse(bx, by, e->r, e->r, RGB32(255, 252, 238));
+}
+
+/* 冲击波 / 水波光环：只涂圆环那一圈像素，按寿命淡出 */
+static void draw_rings(void)
+{
+    int i;
+    for (i = 0; i < MAX_RINGS; i++) {
+        Ring *g = &g_ring[i];
+        float lifeR, r, a, w, cx, cy, ro, ri, ro2, ri2;
+        int y, y0, y1;
+        if (!g->active) continue;
+        if (!in_view(g->x, g->y, 320.0f)) continue;
+        lifeR = clampf(g->life / g->maxLife, 0.0f, 1.0f);
+        r = lerpf(g->r0, g->r1, 1.0f - lifeR * lifeR);    /* 先快后慢地扩张 */
+        a = lifeR * 0.85f;
+        w = g->width * (0.45f + 0.55f * lifeR);
+        cx = TO_SX(g->x) + g_shakeX;
+        cy = TO_SY(g->y) + g_shakeY;
+        ro = r + w * 0.5f;
+        ri = r - w * 0.5f;
+        if (ri < 0.0f) ri = 0.0f;
+        ro2 = ro * ro;
+        ri2 = ri * ri;
+        y0 = (int)(cy - ro);
+        y1 = (int)(cy + ro) + 1;
+        if (y0 < 0) y0 = 0;
+        if (y1 > WIN_H) y1 = WIN_H;
+        for (y = y0; y < y1; y++) {
+            float dy = (float)y + 0.5f - cy;
+            float dyo = ro2 - dy * dy;
+            float xo, xi = 0.0f;
+            int xa, xb, x;
+            if (dyo <= 0.0f) continue;
+            xo = sqrtf(dyo);
+            if (dy * dy < ri2) xi = sqrtf(ri2 - dy * dy);
+            xa = (int)(cx - xo); xb = (int)(cx - xi);
+            for (x = xa; x <= xb; x++) blend_px(x, y, g->color, a);
+            xa = (int)(cx + xi); xb = (int)(cx + xo);
+            for (x = xa; x <= xb; x++) blend_px(x, y, g->color, a);
+        }
+    }
+}
+
+/* 飘字：伤害数字 / 击杀加分，带阴影，快消失时闪一下 */
+static void draw_floats(void)
+{
+    int i;
+    for (i = 0; i < MAX_FLOATS; i++) {
+        FloatText *f = &g_flt[i];
+        float k, sx, sy;
+        int w, font;
+        if (!f->active || f->text[0] == '\0') continue;
+        if (!in_view(f->x, f->y, 90.0f)) continue;
+        k = clampf(f->life / f->maxLife, 0.0f, 1.0f);
+        if (k < 0.30f && (((int)(g_time * 30.0f)) & 1)) continue;
+        sx = TO_SX(f->x) + g_shakeX;
+        sy = TO_SY(f->y) + g_shakeY;
+        font = f->big ? 0 : -1;
+        w = (int)strlen(f->text) * (f->big ? 10 : 7);
+        draw_text((int)sx - w / 2 + 1, (int)sy + 1, f->text, RGB32(0, 0, 0), font);
+        draw_text((int)sx - w / 2, (int)sy, f->text, f->color, font);
+    }
 }
 
 static void draw_particles(void)
@@ -2933,6 +3214,7 @@ static void render(void)
     draw_ground();
     draw_walls();
     draw_wrecks();
+    draw_rings();
     draw_particles();
 
     for (i = 0; i < MAX_ENTITIES; i++) {
@@ -2955,6 +3237,34 @@ static void render(void)
         trim = (i == 0) ? RGB32(16, 50, 76) : RGB32(86, 44, 14);
         draw_tank_body(pl, &g_shape[pl->spec], pl->color, trim, 1.0f);
         draw_tank_hp(pl, &g_shape[pl->spec]);
+    }
+
+    draw_floats();
+
+    /* 残血警告：有活着的玩家血量低于 25% 时，屏幕四周泛红、随心跳一明一暗 */
+    if (g_state == 0) {
+        float worst = 1.0f;
+        int k;
+        for (k = 0; k < MAX_PLAYERS; k++) {
+            Entity *pl = g_players[k];
+            float hr;
+            if (!pl || !pl->active || pl->type != T_PLAYER) continue;
+            hr = (g_pMaxHp[k] > 0) ? (float)g_pHp[k] / (float)g_pMaxHp[k] : 1.0f;
+            if (hr < worst) worst = hr;
+        }
+        if (worst < 0.25f) {
+            float pulse = 0.55f + 0.45f * sinf(g_time * 7.0f);
+            float al = ((0.25f - worst) / 0.25f * 0.55f + 0.30f) * pulse * 0.55f;
+            int t, layers = 10, th = 3;
+            for (t = 0; t < layers; t++) {
+                float aa = al * (1.0f - (float)t / (float)layers);
+                int off = t * th;
+                fill_rect_blend(off, 0, th, WIN_H, RGB32(255, 30, 30), aa);
+                fill_rect_blend(WIN_W - off - th, 0, th, WIN_H, RGB32(255, 30, 30), aa);
+                fill_rect_blend(0, off, WIN_W, th, RGB32(255, 30, 30), aa);
+                fill_rect_blend(0, WIN_H - off - th, WIN_W, th, RGB32(255, 30, 30), aa);
+            }
+        }
     }
 
     if (g_flash > 0.0f) {
@@ -3097,6 +3407,8 @@ static void engine_frame(float dt)
     else {
         g_time += dt;
         par_update(dt);
+        ring_update(dt);
+        float_update(dt);
         camera_update(dt);
     }
     render();
@@ -3492,6 +3804,73 @@ int main(void)
             g_numPlayers = 1;
             g_menu = 0;
             reset_game();
+        }
+
+        /* (7) 4.1 特效：冲击波光环 / 飘字 / 炮口火光 / 爆炸 / 残血红屏 */
+        {
+            int k, nr = 0, nf = 0, np2 = 0;
+            Entity *pl = NULL;
+
+            g_numPlayers = 1;
+            g_levelIdx = 0;
+            reset_game();
+            pl = g_player;
+
+            /* 7.1 重置后特效池必须是干净的 */
+            for (k = 0; k < MAX_RINGS; k++) if (g_ring[k].active) nr++;
+            for (k = 0; k < MAX_FLOATS; k++) if (g_flt[k].active) nf++;
+            printf("重置后特效池: ring=%d float=%d (应为 0/0)\n", nr, nf);
+            if (nr || nf) ok = 0;
+
+            /* 7.2 爆炸 / 开火炮口 / 命中 / 飘字都要能生成 */
+            if (pl && pl->active) {
+                float ex = pl->x + 150.0f, ey = pl->y - 40.0f;
+                explode(ex, ey, RGB32(206, 158, 76), 34, 440.0f, 8.0f);
+                muzzle_fx(pl->x + 60.0f, pl->y, 0.0f, 0.9f);
+                impact_fx(pl->x - 90.0f, pl->y + 60.0f, RGB32(255, 200, 110), 0);
+                float_text_spawn(ex, ey - 30.0f, RGB32(255, 232, 130), 1, "+%d", 100);
+                float_text_spawn(pl->x - 90.0f, pl->y + 40.0f, RGB32(255, 240, 200), 0, "-%d", 20);
+                g_pHp[0] = (int)(g_pMaxHp[0] * 0.15f);    /* 残血：触发红屏警告 */
+                pl->hp = g_pHp[0];
+            }
+            nr = 0; nf = 0;
+            for (k = 0; k < MAX_RINGS; k++) if (g_ring[k].active) nr++;
+            for (k = 0; k < MAX_FLOATS; k++) if (g_flt[k].active) nf++;
+            for (k = 0; k < MAX_PARTICLES; k++) if (g_par[k].active) np2++;
+            printf("生成特效后: ring=%d (应>0) float=%d (应=2) particle=%d (应>0)\n", nr, nf, np2);
+            if (nr <= 0 || nf != 2 || np2 <= 0) ok = 0;
+
+            /* 7.3 跑 10 帧让光环扩散、粒子飞散，再补一个炮口火光，然后截图看效果 */
+            for (k = 0; k < 10; k++) engine_frame(FIXED_DT);
+            if (pl && pl->active) {
+                pl->muzzle = 0.065f;
+                pl->aim = -0.55f;
+                muzzle_fx(pl->x + cosf(pl->aim) * (pl->r + 18.0f),
+                          pl->y + sinf(pl->aim) * (pl->r + 18.0f), pl->aim, 0.9f);
+            }
+            g_flash = 0.0f; g_shake = 0.0f; g_shakeX = g_shakeY = 0.0f;
+            render();
+            save_bmp("selftest_fx.bmp");
+
+            /* 7.4 寿命到了必须自动清空，不能越攒越多 */
+            ring_update(3.0f);
+            float_update(3.0f);
+            for (k = 0; k < MAX_PARTICLES; k++) g_par[k].active = 0;
+            nr = 0; nf = 0;
+            for (k = 0; k < MAX_RINGS; k++) if (g_ring[k].active) nr++;
+            for (k = 0; k < MAX_FLOATS; k++) if (g_flt[k].active) nf++;
+            printf("3 秒后光环/飘字剩余: ring=%d float=%d (应为 0/0)\n", nr, nf);
+            if (nr || nf) ok = 0;
+
+            /* 7.5 reset 必须把残留特效清干净 */
+            ring_spawn(0.0f, 0.0f, 1.0f, 20.0f, 5.0f, RGB32(255, 255, 255), 2.0f);
+            float_text_spawn(0.0f, 0.0f, RGB32(255, 255, 255), 0, "x");
+            reset_game();
+            nr = 0; nf = 0;
+            for (k = 0; k < MAX_RINGS; k++) if (g_ring[k].active) nr++;
+            for (k = 0; k < MAX_FLOATS; k++) if (g_flt[k].active) nf++;
+            printf("特效残留后 reset: ring=%d float=%d (应为 0/0)\n", nr, nf);
+            if (nr || nf) ok = 0;
         }
     }
 
