@@ -44,13 +44,19 @@
 #define MAX_PARTICLES    2048
 #define MAX_RINGS        32         /* 冲击波 / 水波光环数量上限 */
 #define MAX_FLOATS       48         /* 飘字（伤害数字、击杀加分）上限 */
-#define MAX_WALLS        200
-#define MAX_WRECKS       16
-#define MAX_TUFT         560
+#define MAX_WALLS        280
+#define MAX_WRECKS       24
+#define MAX_TUFT         900
 #define FIXED_DT         (1.0f / 60.0f)
 #define MAX_STEPS_PER_FRAME 5
 #define MAX_PLAYERS      2          /* 双人模式：最多 2 个玩家 */
-#define VEHICLE_COUNT    5          /* 轻型、中型、重型、狙击、步战车 */
+#define VEHICLE_COUNT    8          /* 轻、中、重、狙、步战车、BMPT、CM25、防空车 */
+#define PLANE_COUNT      6          /* 6 架二战 40 年代可操控飞机 */
+#define LEVEL_SCALE      1.45f      /* 地图放大倍数：2600x1800 → 3770x2610 */
+#define MAX_AIR_ENEMIES  3          /* 空战模式场上最多敌机 */
+#define MAX_SUPPORT_FOES 2          /* 坦克对局里叫支援时最多来 2 架敌机拦截 */
+#define GM_TANK          0          /* 游戏模式：坦克对局 */
+#define GM_AIR           1          /* 游戏模式：单独的空战模式 */
 
 #define PI_F             3.14159265f
 
@@ -69,9 +75,10 @@
 /* 主菜单两个选项按钮的位置（输入和绘制共用） */
 #define MENU_BX          (WIN_W / 2 - 260)
 #define MENU_BW          520
-#define MENU_BH          84
-#define MENU_Y1          286
-#define MENU_Y2          398
+#define MENU_BH          76
+#define MENU_Y1          268
+#define MENU_Y2          362
+#define MENU_Y3          456
 
 /* =========================== 1. 工具函数 ================================= */
 
@@ -545,7 +552,7 @@ static void draw_text_c(int cx, int y, const char *s, unsigned c, int big)
 typedef struct Entity Entity;
 typedef void (*UpdateFn)(Entity *e, float dt);
 
-enum { T_NONE = 0, T_PLAYER, T_BULLET, T_TANK };
+enum { T_NONE = 0, T_PLAYER, T_BULLET, T_TANK, T_PLANE };
 
 /* ---- 模块化损伤：每辆坦克有 5 个独立模块 ---- */
 enum {
@@ -587,6 +594,16 @@ struct Entity {
     float     dustAcc;       /* 扬尘累计器 */
     float     engSmokeAcc;   /* 发动机损坏后冒黑烟的累计器 */
     float     blockT;        /* 被墙挡住的剩余"沿墙滑"时间 */
+
+    /* ---- 飞机 / 子弹附加字段 ---- */
+    float     throttle;      /* 飞机油门 0..1 */
+    float     bank;          /* 飞机转弯倾斜（画机翼用） */
+    float     dmgAir;        /* 子弹对飞机的伤害（0 = 用 damage；防空车很高） */
+    float     vsGround;      /* 子弹对地面目标的伤害倍率（0 = 1；飞机对地减弱/IL-2 加强） */
+    float     aiLife;        /* 敌机没有目标时的剩余留场时间 */
+    int       gunSide;       /* 机翼机枪左右交替 */
+    int       flak;          /* 1 = 高射炮弹：寿命到了在空中炸开 */
+    int       heavy;         /* 1 = CM25 反坦克导弹：命中大爆炸 */
 
     /* ---- 模块化损伤 ---- */
     float     modHp[MOD_COUNT];      /* 每个模块的剩余耐久 */
@@ -975,12 +992,156 @@ static const Level g_levels[] = {
     },
     1250.0f
 },
+/* ---- 地图 4（新增）：沙漠机场（两条跑道 + 机库 + 绿洲） ---- */
+{
+    "DESERT AIRBASE", 2600.0f, 1800.0f,
+    RGB32(98, 82, 54), RGB32(134, 114, 78), RGB32(178, 156, 110),
+    RGB32(72, 70, 66), RGB32(236, 226, 192),
+    RGB32(40, 92, 116),
+    320.0f, 1500.0f, 20, 28,
+    17,
+    {
+        /* 机库和营房 */
+        {  200.0f,  180.0f, 260.0f, 130.0f, K_BUILDING },
+        {  560.0f,  200.0f, 180.0f, 120.0f, K_BUILDING },
+        {  940.0f,  180.0f, 280.0f, 150.0f, K_BUILDING },
+        { 1560.0f,  180.0f, 260.0f, 140.0f, K_BUILDING },
+        { 1960.0f,  220.0f, 220.0f, 120.0f, K_BUILDING },
+        {  280.0f,  860.0f, 220.0f, 150.0f, K_BUILDING },
+        {  720.0f,  860.0f, 240.0f, 150.0f, K_BUILDING },
+        { 1480.0f,  880.0f, 200.0f, 140.0f, K_BUILDING },
+        { 1900.0f,  860.0f, 240.0f, 160.0f, K_BUILDING },
+        {  360.0f, 1180.0f, 240.0f, 150.0f, K_BUILDING },
+        {  820.0f, 1180.0f, 220.0f, 140.0f, K_BUILDING },
+        { 1680.0f, 1180.0f, 240.0f, 150.0f, K_BUILDING },
+        { 2140.0f, 1180.0f, 200.0f, 140.0f, K_BUILDING },
+        /* 沙袋掩体 */
+        {  620.0f,  560.0f,  80.0f,  70.0f, K_SANDBAG },
+        { 1100.0f,  930.0f,  80.0f,  70.0f, K_SANDBAG },
+        { 1420.0f,  560.0f,  80.0f,  70.0f, K_SANDBAG },
+        { 2020.0f,  560.0f,  80.0f,  70.0f, K_SANDBAG },
+    },
+    4,
+    {
+        {  100.0f,  640.0f, 2400.0f, 140.0f },   /* 主跑道 */
+        { 1220.0f,    0.0f,  110.0f, 1800.0f },  /* 纵向滑行道 */
+        {    0.0f, 1500.0f, 2600.0f,  90.0f },
+        {    0.0f,  360.0f, 2600.0f,  70.0f },
+    },
+    1,
+    { { 2060.0f, 1180.0f, 300.0f, 190.0f } },
+    16,
+    {
+        {  520.0f,  520.0f, 170.0f, RGB32(132, 112, 74) },
+        { 1000.0f, 1080.0f, 190.0f, RGB32(124, 104, 68) },
+        { 1620.0f,  580.0f, 200.0f, RGB32(132, 112, 74) },
+        { 2180.0f,  560.0f, 160.0f, RGB32(112, 96, 64) },
+        {  240.0f, 1060.0f, 150.0f, RGB32(120, 102, 68) },
+        { 1200.0f, 1480.0f, 170.0f, RGB32(132, 112, 74) },
+        { 1880.0f, 1440.0f, 190.0f, RGB32(124, 104, 68) },
+        {  760.0f,  280.0f, 140.0f, RGB32(108, 92, 60) },
+        { 2320.0f, 1020.0f, 150.0f, RGB32(112, 96, 64) },
+        {  120.0f,  420.0f, 120.0f, RGB32(110, 94, 62) },
+        {  900.0f, 1720.0f, 160.0f, RGB32(120, 102, 68) },
+        { 1460.0f, 1000.0f, 140.0f, RGB32(136, 116, 80) },
+        { 2340.0f,  240.0f, 130.0f, RGB32(108, 92, 60) },
+        {  420.0f,  760.0f, 110.0f, RGB32(136, 116, 80) },
+        { 1760.0f, 1320.0f, 140.0f, RGB32(124, 104, 68) },
+        {  560.0f, 1360.0f, 120.0f, RGB32(112, 96, 64) },
+    },
+    0.0f
+},
+/* ---- 地图 5（新增）：雪原港口（雪地 + 港口 + 仓库 + 结冰的松林） ---- */
+{
+    "FROST HARBOR", 2600.0f, 1800.0f,
+    RGB32(178, 190, 204), RGB32(112, 120, 134), RGB32(152, 160, 174),
+    RGB32(86, 92, 104), RGB32(222, 230, 242),
+    RGB32(34, 72, 110),
+    380.0f, 380.0f, 46, 16,
+    14,
+    {
+        /* 港口仓库 */
+        {  180.0f,  160.0f, 260.0f, 150.0f, K_BUILDING },
+        {  560.0f,  180.0f, 220.0f, 140.0f, K_BUILDING },
+        { 1040.0f,  160.0f, 300.0f, 160.0f, K_BUILDING },
+        { 1680.0f,  180.0f, 240.0f, 150.0f, K_BUILDING },
+        { 2080.0f,  200.0f, 260.0f, 150.0f, K_BUILDING },
+        {  220.0f,  720.0f, 240.0f, 160.0f, K_BUILDING },
+        {  640.0f,  760.0f, 280.0f, 170.0f, K_BUILDING },
+        { 1160.0f,  720.0f, 220.0f, 150.0f, K_BUILDING },
+        { 1820.0f,  740.0f, 260.0f, 160.0f, K_BUILDING },
+        { 2200.0f,  760.0f, 200.0f, 140.0f, K_BUILDING },
+        {  360.0f, 1080.0f, 280.0f, 150.0f, K_BUILDING },
+        {  900.0f, 1100.0f, 240.0f, 150.0f, K_BUILDING },
+        { 1500.0f, 1080.0f, 280.0f, 160.0f, K_BUILDING },
+        { 2000.0f, 1100.0f, 240.0f, 150.0f, K_BUILDING },
+    },
+    3,
+    {
+        {    0.0f,  560.0f, 2600.0f, 100.0f },
+        { 1240.0f,    0.0f,  110.0f, 1420.0f },
+        {    0.0f, 1220.0f, 2600.0f,  90.0f },
+    },
+    1,
+    { { 0.0f, 1420.0f, 2600.0f, 380.0f } },   /* 港口海面 */
+    16,
+    {
+        {  520.0f,  480.0f, 180.0f, RGB32(206, 216, 228) },
+        { 1040.0f,  520.0f, 200.0f, RGB32(158, 172, 190) },
+        { 1640.0f,  480.0f, 190.0f, RGB32(206, 216, 228) },
+        { 2200.0f,  520.0f, 170.0f, RGB32(162, 176, 194) },
+        {  240.0f, 1000.0f, 150.0f, RGB32(200, 212, 226) },
+        { 1180.0f, 1000.0f, 170.0f, RGB32(206, 216, 228) },
+        { 1760.0f, 1000.0f, 180.0f, RGB32(160, 174, 192) },
+        {  720.0f,  380.0f, 140.0f, RGB32(152, 166, 184) },
+        { 2360.0f,  900.0f, 140.0f, RGB32(200, 212, 226) },
+        {  140.0f,  460.0f, 120.0f, RGB32(156, 170, 188) },
+        {  860.0f, 1340.0f, 150.0f, RGB32(206, 216, 228) },
+        { 1460.0f,  880.0f, 140.0f, RGB32(158, 172, 190) },
+        { 2360.0f,  340.0f, 130.0f, RGB32(204, 214, 228) },
+        {  420.0f,  640.0f, 110.0f, RGB32(162, 176, 194) },
+        { 1900.0f, 1320.0f, 140.0f, RGB32(200, 212, 226) },
+        {  620.0f, 1380.0f, 120.0f, RGB32(150, 164, 182) },
+    },
+    0.0f
+},
 };
 
 #define LEVEL_COUNT ((int)(sizeof(g_levels) / sizeof(g_levels[0])))
 
 static int          g_levelIdx;
+static Level        g_levelCur;         /* 按 LEVEL_SCALE 放大后的当前地图 */
 static const Level *g_level;
+
+/* 选地图：把原地图所有坐标统一乘 LEVEL_SCALE，世界从 2600x1800 变成 3770x2610 */
+static void level_select(int idx)
+{
+    const Level *s = &g_levels[idx];
+    int i;
+    g_levelCur = *s;
+    g_levelCur.worldW = s->worldW * LEVEL_SCALE;
+    g_levelCur.worldH = s->worldH * LEVEL_SCALE;
+    g_levelCur.spawnX = s->spawnX * LEVEL_SCALE;
+    g_levelCur.spawnY = s->spawnY * LEVEL_SCALE;
+    g_levelCur.spawnMaxX = s->spawnMaxX * LEVEL_SCALE;
+    for (i = 0; i < s->wallCount; i++) {
+        g_levelCur.walls[i].x *= LEVEL_SCALE; g_levelCur.walls[i].y *= LEVEL_SCALE;
+        g_levelCur.walls[i].w *= LEVEL_SCALE; g_levelCur.walls[i].h *= LEVEL_SCALE;
+    }
+    for (i = 0; i < s->roadCount; i++) {
+        g_levelCur.roads[i].x *= LEVEL_SCALE; g_levelCur.roads[i].y *= LEVEL_SCALE;
+        g_levelCur.roads[i].w *= LEVEL_SCALE; g_levelCur.roads[i].h *= LEVEL_SCALE;
+    }
+    for (i = 0; i < s->waterCount; i++) {
+        g_levelCur.waters[i].x *= LEVEL_SCALE; g_levelCur.waters[i].y *= LEVEL_SCALE;
+        g_levelCur.waters[i].w *= LEVEL_SCALE; g_levelCur.waters[i].h *= LEVEL_SCALE;
+    }
+    for (i = 0; i < s->patchCount; i++) {
+        g_levelCur.patches[i].x *= LEVEL_SCALE; g_levelCur.patches[i].y *= LEVEL_SCALE;
+        g_levelCur.patches[i].r *= LEVEL_SCALE;
+    }
+    g_level = &g_levelCur;
+}
 
 /* 运行时的墙表 = 地图自带建筑 + 程序生成的树/石头 */
 static Wall g_wall[MAX_WALLS];
@@ -1174,8 +1335,10 @@ static void build_world(void)
         g_wallCount++;
     }
 
-    /* 树：小方块做碰撞（树干），画的时候画一大团树冠 */
-    for (i = 0; i < g_level->treeCount && g_wallCount < MAX_WALLS; i++) {
+    /* 树：小方块做碰撞（树干），画的时候画一大团树冠（地图放大后树也按比例多铺一些） */
+    {
+        int nTrees = (int)(g_level->treeCount * 1.35f);
+        for (i = 0; i < nTrees && g_wallCount < MAX_WALLS; i++) {
         float x = rng_f(70.0f, g_level->worldW - 70.0f);
         float y = rng_f(70.0f, g_level->worldH - 70.0f);
         int k, bad = 0;
@@ -1191,9 +1354,12 @@ static void build_world(void)
         g_wall[g_wallCount].kind = K_TREE;
         g_wallCount++;
     }
+    }
 
     /* 石头 */
-    for (i = 0; i < g_level->rockCount && g_wallCount < MAX_WALLS; i++) {
+    {
+        int nRocks = (int)(g_level->rockCount * 1.25f);
+        for (i = 0; i < nRocks && g_wallCount < MAX_WALLS; i++) {
         float x = rng_f(70.0f, g_level->worldW - 70.0f);
         float y = rng_f(70.0f, g_level->worldH - 70.0f);
         int k, bad = 0;
@@ -1209,6 +1375,7 @@ static void build_world(void)
         g_wall[g_wallCount].h = rh;
         g_wall[g_wallCount].kind = K_ROCK;
         g_wallCount++;
+    }
     }
 
     /* 草簇：纯装饰，铺满地图 */
@@ -1259,6 +1426,15 @@ static const TankSpec g_specs[VEHICLE_COUNT] = {
     /* 4 步战车 IFV：小口径机炮连发，跑得快，单发伤害低，靠泼子弹吃饭 */
     { "IFV",      95.0f, 24.0f, 215.0f, 260.0f, 420.0f, 0.35f, 820.0f,  5.0f, 120,
       RGB32(196, 112, 70), RGB32(88, 46, 26) },
+    /* 5 BMPT 终结者：坦克支援战车，双联 30mm 机炮 + 4 发反坦克导弹，皮厚、射速快 */
+    { "BMPT",    210.0f, 31.0f, 130.0f, 300.0f, 470.0f, 0.24f, 840.0f,  9.0f, 230,
+      RGB32(96, 118, 82), RGB32(42, 54, 38) },
+    /* 6 CM25：M113 底盘的陶式反坦克导弹车，跑得一般，一发很疼但装填慢 */
+    { "CM25",    110.0f, 25.0f, 155.0f, 560.0f, 800.0f, 3.0f, 540.0f, 36.0f, 200,
+      RGB32(132, 140, 98), RGB32(62, 68, 44) },
+    /* 7 防空车 SPAA：双联高炮，打坦克很刮痧，打飞机伤害翻好几倍 */
+    { "SPAA",     95.0f, 23.0f, 195.0f, 430.0f, 620.0f, 0.30f, 980.0f,  4.0f, 160,
+      RGB32(112, 128, 136), RGB32(48, 58, 68) },
 };
 
 /* 坦克外形尺寸（从 11.3 挪上来，模块命中判定也要用它） */
@@ -1277,6 +1453,9 @@ static const TankShape g_shape[VEHICLE_COUNT] = {
     { 31.0f, 38.0f, 18.5f, 44.0f, 11.0f, 13.6f },  /* HEAVY：又宽又厚 */
     { 19.0f, 32.0f, 11.0f, 64.0f, 5.2f, 8.4f },   /* SNIPER：一根长炮 */
     { 21.0f, 28.0f, 10.5f, 34.0f, 4.2f, 9.6f },   /* IFV：车体略小，细机炮管 */
+    { 25.0f, 34.0f, 12.0f, 36.0f, 4.4f, 12.0f },  /* BMPT：厚底盘 + 双联机炮 */
+    { 21.0f, 29.0f, 11.0f, 42.0f, 9.5f, 10.5f },  /* CM25：M113 盒子车体，大方盒导弹发射器 */
+    { 21.0f, 28.0f, 11.5f, 38.0f, 4.2f, 9.8f },   /* SPAA：双联高炮 + 雷达 */
 };
 
 /* 玩家可切换的 5 种载具：血/速度/单发伤害/装填/弹速 各不相同 */
@@ -1299,13 +1478,68 @@ static const PlayerSpec g_playerSpecs[VEHICLE_COUNT] = {
     { 120.0f, 150.0f,  55.0f, 1.40f, 1200.0f },
     /* 4 步战车 IFV：按住开火键机炮连发，单发伤害低，射速极快 */
     { 150.0f, 230.0f,   8.0f, 0.14f,  860.0f },
+    /* 5 BMPT：血厚，双联机炮连发，单发比 IFV 疼不少 */
+    { 320.0f, 150.0f,  14.0f, 0.16f,  900.0f },
+    /* 6 CM25：陶式导弹，飞得慢，一发重创，装填慢 */
+    { 130.0f, 165.0f,  85.0f, 2.00f,  560.0f },
+    /* 7 防空车 SPAA：射速极快的高炮，打坦克刮痧，打飞机很疼 */
+    { 140.0f, 235.0f,   6.0f, 0.10f, 1050.0f },
 };
 
 #define PLAYER_SPEC     1       /* 单人默认：中型 */
 #define IFV_SPEC        4       /* 双人模式 P2 默认：步战车 */
+#define BMPT_SPEC       5
+#define CM25_SPEC       6
+#define SPAA_SPEC       7
+
+/* ---- 6 架可操控的二战飞机（约 1940 年代） ---- */
+typedef struct {
+    const char *name;
+    int         year;
+    float       hp;
+    float       speed;       /* 满油门最高速度 */
+    float       turn;        /* 每秒转多少弧度 */
+    float       fireCd;
+    float       damage;
+    float       bulletSpeed;
+    float       radius;
+    float       vsGround;    /* 对地攻击伤害倍率：战斗机刮痧，IL-2 强击机加倍 */
+    int         score;
+    unsigned    body, trim;
+} PlaneSpec;
+
+static const PlaneSpec g_planes[PLANE_COUNT] = {
+    /* 0 喷火 Spitfire（英国 1940）：均衡狗斗机 */
+    { "SPITFIRE", 1940,  90.0f, 380.0f, 2.7f, 0.10f, 5.0f, 880.0f, 21.0f, 0.35f, 100,
+      RGB32(126, 144, 88), RGB32(52, 66, 38) },
+    /* 1 Bf 109（德国 1937/39）：速度快、机炮狠 */
+    { "Bf109",    1939,  85.0f, 410.0f, 2.4f, 0.09f, 6.0f, 920.0f, 20.0f, 0.40f, 110,
+      RGB32(152, 158, 142), RGB32(72, 76, 68) },
+    /* 2 零式 Zero（日本 1940）：极灵活、皮薄 */
+    { "ZERO",     1940,  65.0f, 360.0f, 3.1f, 0.10f, 4.0f, 860.0f, 19.0f, 0.30f,  90,
+      RGB32(214, 206, 166), RGB32(122, 44, 32) },
+    /* 3 P-51 野马（美国 1942）：最快、火力猛 */
+    { "P-51",     1942,  95.0f, 440.0f, 2.3f, 0.08f, 6.0f, 960.0f, 21.0f, 0.45f, 130,
+      RGB32(196, 200, 206), RGB32(170, 52, 40) },
+    /* 4 伊尔-2 IL-2（苏联 1941）：装甲最厚、慢，但打地面超疼（支援首选） */
+    { "IL-2",     1941, 150.0f, 310.0f, 1.9f, 0.12f, 7.0f, 820.0f, 23.0f, 1.30f, 140,
+      RGB32(84, 104, 70), RGB32(40, 52, 34) },
+    /* 5 F4U 海盗（美国 1940 首飞）：高速重战机 */
+    { "F4U",      1940, 100.0f, 460.0f, 2.1f, 0.085f, 6.0f, 940.0f, 21.0f, 0.45f, 150,
+      RGB32(58, 80, 116), RGB32(30, 42, 64) },
+};
 
 static int     g_score;
 static int     g_kills;
+static int     g_gameMode = GM_TANK;         /* GM_TANK 坦克对局 / GM_AIR 空战模式 */
+static int     g_planeSel = 3;               /* 当前选的飞机（默认 P-51，支援也用它） */
+static Entity *g_airPlayer;                  /* 空战模式里的玩家飞机 */
+static Entity *g_supPlane;                   /* 坦克对局里叫出来的支援飞机 */
+static int     g_airSupport;                 /* 1 = 正在天上开支援飞机 */
+static float   g_supCd;                      /* 支援冷却（秒） */
+static float   g_spaaAim;                    /* 防空车瞄准角（备用） */
+static int     g_airTier;                    /* 已经刷了多少架敌机 / 多少波 */
+static float   g_airSpawnT;                  /* 敌机 / 防空车补刷倒计时 */
 static int     g_pHp[MAX_PLAYERS];           /* 每个玩家的血量 */
 static int     g_pMaxHp[MAX_PLAYERS];        /* 每个玩家的最大血量 */
 static char    g_pNotice[MAX_PLAYERS][48];   /* 每个玩家最近一条模块提示 */
@@ -1326,6 +1560,18 @@ static void upd_bullet(Entity *e, float dt);
 static void upd_tank(Entity *e, float dt);
 static void player_switch_vehicle(int spec);
 static void render_menu(void);
+static void upd_plane_player(Entity *e, float dt);
+static void upd_plane_enemy(Entity *e, float dt);
+static void upd_spaa(Entity *e, float dt);
+static void spawn_air_enemy(void);
+static void spawn_spaa(void);
+static void air_support_toggle(void);
+static void player_switch_plane(int spec);
+static void draw_plane(const Entity *e);
+static void hud_notice(const char *txt, unsigned col, float t);
+static void damage_plane(Entity *p, float dmg);
+static Entity *nearest_player_plane(float x, float y);
+static Entity *spawn_plane(int spec, int team, float x, float y, float heading);
 
 /* ---------- 9.0 残骸 ---------- */
 
@@ -1644,6 +1890,15 @@ static void upd_player(Entity *e, float dt)
     if (e->muzzle > 0.0f) e->muzzle -= dt;
     modules_update(e, dt);
 
+    /* 坦克对局里开着支援机：P1 的坦克原地停稳等人回来，不受键盘控制 */
+    if (g_airSupport && pid == 0) {
+        e->vx *= 0.80f;
+        e->vy *= 0.80f;
+        e->x += e->vx * dt;
+        e->y += e->vy * dt;
+        return;
+    }
+
     /* 两个玩家的按键互不抢：
      *   P1：W A S D 移动，鼠标瞄准，鼠标左键 / 空格 开火
      *   P2：↑ ↓ ← → 移动（炮塔跟着移动方向转），回车 开火
@@ -1740,13 +1995,30 @@ static void upd_player(Entity *e, float dt)
                 b->team = 0;
                 b->damage = ps->damage;
                 b->color = COLOR_BULLET;
+                if (e->spec == CM25_SPEC) {
+                    /* 陶式导弹：大、慢、重、命中大爆炸 */
+                    b->r = 6.5f;
+                    b->life = 2.8f;
+                    b->heavy = 1;
+                    b->vsGround = 1.0f;
+                    b->color = RGB32(255, 200, 110);
+                } else if (e->spec == SPAA_SPEC) {
+                    /* 防空车高炮：对空伤害 ×3.5，打坦克只有 6 */
+                    b->dmgAir = ps->damage * 3.5f;
+                    b->r = 4.0f;
+                    b->color = RGB32(255, 170, 90);
+                }
                 b->update = upd_bullet;
             }
             e->cooldown = ps->fireCd;
             e->muzzle = 0.07f;
-            muzzle_fx(e->x + cosf(e->aim) * (e->r + 18.0f),
-                      e->y + sinf(e->aim) * (e->r + 18.0f),
-                      e->aim, g_shape[e->spec].barW * 0.16f);
+            {
+                float ma = 1.0f;
+                if (e->spec == CM25_SPEC) ma = 1.6f;
+                muzzle_fx(e->x + cosf(e->aim) * (e->r + 18.0f),
+                          e->y + sinf(e->aim) * (e->r + 18.0f),
+                          e->aim, g_shape[e->spec].barW * 0.16f * ma);
+            }
             if (g_shake < 2.5f) g_shake = 2.5f;
         }
     }
@@ -1768,10 +2040,13 @@ static Entity *nearest_player(float x, float y)
     int i;
     Entity *best = NULL;
     float bd = 1e18f;
+    /* 空战模式地面坦克不打飞机；坦克局里正开着支援机的 P1 坦克停火不挨打（双人时 P2 照常被追着打） */
+    if (g_gameMode == GM_AIR) return NULL;
     for (i = 0; i < MAX_PLAYERS; i++) {
         Entity *p = g_players[i];
         float d;
         if (!p || !p->active || p->type != T_PLAYER) continue;
+        if (g_airSupport && p->pid == 0) continue;
         d = lenf(p->x - x, p->y - y);
         if (d < bd) { bd = d; best = p; }
     }
@@ -1789,6 +2064,10 @@ static void player_die(Entity *p)
     add_wreck(p);
     p->active = 0;
     g_entCount--;
+    /* 坦克被毁时人也没法继续开支援机了 */
+    if (g_supPlane && g_supPlane->active) { g_supPlane->active = 0; g_entCount--; }
+    g_supPlane = NULL;
+    g_airSupport = 0;
     /* 双人模式：一个倒下另一个还能接着打，两个都倒下才 GAME OVER */
     if (!any_player_alive()) g_state = 1;
 }
@@ -1859,6 +2138,10 @@ static void upd_bullet(Entity *e, float dt)
     if (e->life <= 0.0f ||
         e->x < -40.0f || e->x > g_level->worldW + 40.0f ||
         e->y < -40.0f || e->y > g_level->worldH + 40.0f) {
+        if (e->flak) {
+            explode(e->x, e->y, RGB32(255, 170, 90), 10, 240.0f, 0.0f);
+            ring_spawn(e->x, e->y, 4.0f, 46.0f, 0.35f, RGB32(255, 190, 120), 2.5f);
+        }
         kill(e);
         return;
     }
@@ -1882,14 +2165,28 @@ static void upd_bullet(Entity *e, float dt)
     }
 
     if (e->team == 0) {
+        int hit = 0;
         for (i = 0; i < MAX_ENTITIES; i++) {
             Entity *t = &g_ent[i];
             if (!t->active || t->type != T_TANK) continue;
             if (!circles_hit(e, t)) continue;
+            if (e->heavy) { explode(e->x, e->y, RGB32(255, 170, 80), 20, 380.0f, 5.0f); }
+            else { burst(t->x, t->y, 10, COLOR_BULLET, 250.0f); impact_fx(e->x, e->y, RGB32(255, 190, 100), 0); }
             kill(e);
-            burst(t->x, t->y, 10, COLOR_BULLET, 250.0f);
+            damage_tank(t, e->damage * (e->vsGround > 0.0f ? e->vsGround : 1.0f), e->x, e->y);
+            hit = 1;
+            break;
+        }
+        if (hit) return;
+        /* 玩家方子弹打敌方飞机（空战模式 / 支援时的拦截机 / 玩家防空车打敌机） */
+        for (i = 0; i < MAX_ENTITIES; i++) {
+            Entity *t = &g_ent[i];
+            if (!t->active || t->type != T_PLANE || t->team != 1) continue;
+            if (!circles_hit(e, t)) continue;
+            kill(e);
+            burst(t->x, t->y, 8, RGB32(255, 210, 140), 220.0f);
             impact_fx(e->x, e->y, RGB32(255, 190, 100), 0);
-            damage_tank(t, e->damage, e->x, e->y);
+            damage_plane(t, e->dmgAir > 0.0f ? e->dmgAir : e->damage);
             return;
         }
     } else {
@@ -1898,12 +2195,23 @@ static void upd_bullet(Entity *e, float dt)
             Entity *p = g_players[k];
             if (!p || !p->active || p->type != T_PLAYER) continue;
             if (circles_hit(e, p)) {
+                if (e->heavy) { explode(e->x, e->y, RGB32(255, 170, 80), 20, 380.0f, 5.0f); }
+                else { burst(p->x, p->y, 11, RGB32(255, 140, 120), 270.0f); impact_fx(e->x, e->y, RGB32(255, 140, 100), 0); }
                 kill(e);
-                burst(p->x, p->y, 11, RGB32(255, 140, 120), 270.0f);
-                impact_fx(e->x, e->y, RGB32(255, 140, 100), 0);
                 damage_player(p, e->damage, e->x, e->y);
                 return;
             }
+        }
+        /* 敌方子弹（敌机 / 高射炮）打玩家方飞机 */
+        for (i = 0; i < MAX_ENTITIES; i++) {
+            Entity *t = &g_ent[i];
+            if (!t->active || t->type != T_PLANE || t->team != 0) continue;
+            if (!circles_hit(e, t)) continue;
+            if (e->flak) explode(e->x, e->y, RGB32(255, 170, 90), 12, 280.0f, 0.0f);
+            else burst(t->x, t->y, 8, RGB32(255, 170, 130), 220.0f);
+            kill(e);
+            damage_plane(t, e->dmgAir > 0.0f ? e->dmgAir : e->damage);
+            return;
         }
     }
 }
@@ -1924,6 +2232,13 @@ static void upd_tank(Entity *e, float dt)
     if (e->cooldown > 0.0f) e->cooldown -= dt;
     if (e->muzzle > 0.0f) e->muzzle -= dt;
     modules_update(e, dt);
+
+    /* 坦克对局里玩家开着支援机时，敌方防空车暂停对地、专门对空开火 */
+    if (e->spec == SPAA_SPEC && g_airSupport && g_gameMode == GM_TANK &&
+        nearest_player_plane(e->x, e->y)) {
+        upd_spaa(e, dt);
+        return;
+    }
 
     tgt = nearest_player(e->x, e->y);
     if (!tgt || g_state != 0) {
@@ -2066,6 +2381,8 @@ static void upd_tank(Entity *e, float dt)
                 b->team = 1;
                 b->damage = sp->damage;
                 b->color = RGB32(255, 122, 96);
+                if (e->spec == CM25_SPEC) { b->r = 6.5f; b->life = 2.8f; b->heavy = 1; }
+                if (e->spec == SPAA_SPEC) { b->dmgAir = sp->damage * 3.0f; b->r = 4.0f; b->color = RGB32(255, 160, 90); }
                 b->update = upd_bullet;
             }
             e->cooldown = sp->fireCd * randf_range(0.85f, 1.15f);
@@ -2080,11 +2397,11 @@ static void upd_tank(Entity *e, float dt)
 
 /* ---------- 9.5 敌方刷新 ---------- */
 
-static const int g_spawnOrder[12] = { 0, 1, 0, 1, 2, 1, 0, 3, 2, 1, 4, 1 };
+static const int g_spawnOrder[16] = { 0, 1, 0, 1, 2, 1, 0, 3, 2, 1, 4, 1, 5, 4, 6, 7 };
 
 static void spawn_enemy(void)
 {
-    int spec = (g_spawnSeq < 12) ? g_spawnOrder[g_spawnSeq] : (rand() % VEHICLE_COUNT);
+    int spec = (g_spawnSeq < 16) ? g_spawnOrder[g_spawnSeq] : (rand() % VEHICLE_COUNT);
     const TankSpec *sp = &g_specs[spec];
     Entity *t = spawn(T_TANK);
     float x = 0.0f, y = 0.0f;
@@ -2116,7 +2433,8 @@ static void reset_game(void)
     int pSpec[MAX_PLAYERS];
     float px[MAX_PLAYERS], py[MAX_PLAYERS];
 
-    g_level = &g_levels[g_levelIdx];
+    g_levelIdx = (g_levelIdx < 0 || g_levelIdx >= LEVEL_COUNT) ? 0 : g_levelIdx;
+    level_select(g_levelIdx);
     g_rng = 20260101u + (unsigned)g_levelIdx * 7919u;
 
     ents_clear();
@@ -2136,6 +2454,13 @@ static void reset_game(void)
     g_spawnSeq = 0;
     g_time = 0.0f;
     g_menu = 0;
+    g_airPlayer = NULL;
+    g_supPlane = NULL;
+    g_airSupport = 0;
+    g_supCd = 0.0f;
+    g_spaaAim = 0.0f;
+    g_airTier = 0;
+    g_airSpawnT = 1.6f;
     for (i = 0; i < MAX_PLAYERS; i++) {
         g_players[i] = NULL;
         g_pHp[i] = 0;
@@ -2145,6 +2470,21 @@ static void reset_game(void)
         g_pNoticeCol[i] = COLOR_TEXT;
     }
     g_player = NULL;
+
+    /* ---------- 空战模式：玩家开飞机，天上刷敌机，地上刷敌方防空车 ---------- */
+    if (g_gameMode == GM_AIR) {
+        float cx = g_level->worldW * 0.5f, cy = g_level->worldH * 0.5f;
+        g_numPlayers = 1;
+        if (g_planeSel < 0 || g_planeSel >= PLANE_COUNT) g_planeSel = 3;
+        g_airPlayer = spawn_plane(g_planeSel, 0, cx, cy, -0.5f);
+        if (g_airPlayer) { g_airPlayer->throttle = 0.9f; g_airPlayer->pid = 0; }
+        g_camX = clampf(cx - WIN_W * 0.5f, 0.0f, g_level->worldW - WIN_W);
+        g_camY = clampf(cy - WIN_H * 0.5f, 0.0f, g_level->worldH - WIN_H);
+        for (i = 0; i < MAX_AIR_ENEMIES; i++) spawn_air_enemy();
+        spawn_spaa();
+        spawn_spaa();
+        return;
+    }
 
     /* 单人：只有 P1（默认中型 MEDIUM）
      * 双人：P1 中型 MEDIUM，P2 步战车 IFV（两个人一起打 AI） */
@@ -2222,6 +2562,378 @@ static void player_switch_vehicle(int spec)
     module_notice(p, buf, COLOR_ACCENT);
 }
 
+/* ======================= 9.7 飞机 / 防空车 / 空战 ======================== */
+
+static void hud_notice(const char *txt, unsigned col, float t)
+{
+    snprintf(g_pNotice[0], sizeof(g_pNotice[0]), "%.47s", txt);
+    g_pNoticeT[0] = t;
+    g_pNoticeCol[0] = col;
+}
+
+/* 找离 (x,y) 最近的玩家方飞机（空战模式的玩家机、或坦克局里叫出来的支援机） */
+static Entity *nearest_player_plane(float x, float y)
+{
+    int i;
+    Entity *best = NULL;
+    float bd = 1e18f;
+    for (i = 0; i < MAX_ENTITIES; i++) {
+        Entity *e = &g_ent[i];
+        float d;
+        if (!e->active || e->type != T_PLANE || e->team != 0) continue;
+        d = lenf(e->x - x, e->y - y);
+        if (d < bd) { bd = d; best = e; }
+    }
+    return best;
+}
+
+static Entity *spawn_plane(int spec, int team, float x, float y, float heading)
+{
+    const PlaneSpec *ps = &g_planes[spec];
+    Entity *e = spawn(T_PLANE);
+    if (!e) return NULL;
+    e->x = x; e->y = y;
+    e->heading = heading; e->aim = heading;
+    e->spec = spec;
+    e->team = team;
+    e->r = ps->radius;
+    e->hp = (int)ps->hp;
+    e->maxHp = (int)ps->hp;
+    e->throttle = 0.85f;
+    e->bank = 0.0f;
+    e->pid = 0;
+    e->aiLife = 3.0f;
+    e->color = ps->body;
+    e->update = (team == 0) ? upd_plane_player : upd_plane_enemy;
+    return e;
+}
+
+/* 快飞出世界边界时自动把机头掰回地图中心，免得一眨眼就撞墙 */
+static int plane_boundary_steer(Entity *e, float dt)
+{
+    float m = 170.0f;
+    float cx = g_level->worldW * 0.5f, cy = g_level->worldH * 0.5f;
+    if (e->x < m || e->x > g_level->worldW - m || e->y < m || e->y > g_level->worldH - m) {
+        float want = atan2f(cy - e->y, cx - e->x);
+        e->heading = angle_lerp(e->heading, want, clampf(dt * 2.6f, 0.0f, 1.0f));
+        return 1;
+    }
+    return 0;
+}
+
+static void plane_move(Entity *e, float dt)
+{
+    const PlaneSpec *ps = &g_planes[e->spec];
+    float sp = ps->speed * (0.45f + 0.55f * clampf(e->throttle, 0.0f, 1.0f));
+    e->vx = cosf(e->heading) * sp;
+    e->vy = sinf(e->heading) * sp;
+    e->x += e->vx * dt;
+    e->y += e->vy * dt;
+    if (e->x < e->r) e->x = e->r;
+    if (e->x > g_level->worldW - e->r) e->x = g_level->worldW - e->r;
+    if (e->y < e->r) e->y = e->r;
+    if (e->y > g_level->worldH - e->r) e->y = g_level->worldH - e->r;
+
+    if (e->hurt > 0.0f) e->hurt -= dt;
+    if (e->muzzle > 0.0f) e->muzzle -= dt;
+
+    /* 尾烟：拖着一条淡淡的线，在空战里能看清谁在追谁 */
+    e->smokeAcc += dt * 26.0f;
+    while (e->smokeAcc > 1.0f) {
+        float back = e->heading + PI_F + randf_range(-0.25f, 0.25f);
+        e->smokeAcc -= 1.0f;
+        par_spawn_g(e->x + cosf(back) * e->r, e->y + sinf(back) * e->r,
+                    cosf(back) * 18.0f, sinf(back) * 18.0f,
+                    randf_range(0.35f, 0.75f), randf_range(2.0f, 3.6f),
+                    (e->team == 1) ? RGB32(72, 74, 82) : RGB32(205, 210, 220), -6.0f);
+    }
+}
+
+static void plane_fire(Entity *e)
+{
+    const PlaneSpec *ps = &g_planes[e->spec];
+    Entity *b = spawn(T_BULLET);
+    float ca = cosf(e->heading), sa = sinf(e->heading);
+    float side = (e->gunSide++ & 1) ? 1.0f : -1.0f;
+    if (b) {
+        float ox = -sa * side * 9.0f, oy = ca * side * 9.0f;
+        b->x = e->x + ca * (e->r + 8.0f) + ox;
+        b->y = e->y + sa * (e->r + 8.0f) + oy;
+        b->vx = ca * ps->bulletSpeed + e->vx * 0.35f;
+        b->vy = sa * ps->bulletSpeed + e->vy * 0.35f;
+        b->r = 3.4f;
+        b->life = 1.0f;
+        b->team = e->team;
+        b->damage = ps->damage;
+        b->vsGround = ps->vsGround;
+        b->dmgAir = ps->damage;          /* 空战对飞机用原始伤害 */
+        b->color = (e->team == 0) ? RGB32(255, 236, 150) : RGB32(255, 120, 96);
+        b->update = upd_bullet;
+    }
+    e->cooldown = ps->fireCd;
+    e->muzzle = 0.07f;
+    muzzle_fx(e->x + ca * (e->r + 10.0f), e->y + sa * (e->r + 10.0f), e->heading, 0.55f);
+}
+
+/* 玩家开的飞机（空战模式 / 坦克局里的空中支援都走这里） */
+static void upd_plane_player(Entity *e, float dt)
+{
+    const PlaneSpec *ps = &g_planes[e->spec];
+    int left  = key_down('A') || key_down(VK_LEFT);
+    int right = key_down('D') || key_down(VK_RIGHT);
+    int thrUp = key_down('W') || key_down(VK_UP);
+    int thrDn = key_down('S') || key_down(VK_DOWN);
+    int fire  = g_mouseDown || key_down(VK_SPACE);
+    float turnIn = (right ? 1.0f : 0.0f) - (left ? 1.0f : 0.0f);
+    float target = 0.85f;
+
+    if (thrUp) target = 1.0f;
+    if (thrDn) target = 0.40f;
+    e->throttle = lerpf(e->throttle, target, clampf(dt * 3.0f, 0.0f, 1.0f));
+    e->bank = lerpf(e->bank, turnIn, clampf(dt * 6.0f, 0.0f, 1.0f));
+    if (!plane_boundary_steer(e, dt))
+        e->heading += turnIn * ps->turn * (0.75f + 0.25f * e->throttle) * dt;
+    e->aim = e->heading;
+    plane_move(e, dt);
+
+    if (e->cooldown > 0.0f) e->cooldown -= dt;
+    if (fire && e->cooldown <= 0.0f) plane_fire(e);
+}
+
+/* 敌机 AI：追最近的一架玩家飞机，机头对准就扫射；没目标就飞一会儿自己离场 */
+static void upd_plane_enemy(Entity *e, float dt)
+{
+    const PlaneSpec *ps = &g_planes[e->spec];
+    Entity *tgt = nearest_player_plane(e->x, e->y);
+    float turnIn = 0.0f;
+
+    if (!e->active) return;
+    if (e->cooldown > 0.0f) e->cooldown -= dt;
+    e->throttle = lerpf(e->throttle, 0.85f, clampf(dt * 3.0f, 0.0f, 1.0f));
+
+    if (tgt) {
+        float dx = tgt->x - e->x, dy = tgt->y - e->y;
+        float dist = lenf(dx, dy);
+        float lead = dist / maxf(300.0f, ps->bulletSpeed);
+        float want = atan2f(tgt->y + tgt->vy * lead - e->y, tgt->x + tgt->vx * lead - e->x);
+        float diff = want - e->heading;
+        while (diff >  PI_F) diff -= 2.0f * PI_F;
+        while (diff < -PI_F) diff += 2.0f * PI_F;
+        turnIn = clampf(diff * 2.4f, -1.0f, 1.0f);
+        if (!plane_boundary_steer(e, dt))
+            e->heading += turnIn * ps->turn * 0.9f * dt;
+        e->aiLife = 3.0f;
+        if (fabsf(diff) < 0.11f && dist < 560.0f && e->cooldown <= 0.0f) plane_fire(e);
+    } else {
+        plane_boundary_steer(e, dt);
+        e->aiLife -= dt;
+        if (e->aiLife <= 0.0f) { kill(e); return; }
+    }
+    e->bank = lerpf(e->bank, turnIn, clampf(dt * 6.0f, 0.0f, 1.0f));
+    e->aim = e->heading;
+    plane_move(e, dt);
+}
+
+/* 防空车：盯着天上的飞机打高射炮，三连发带提前量，炮弹会在空中开花 */
+static void upd_spaa(Entity *e, float dt)
+{
+    const TankSpec *sp = &g_specs[e->spec];
+    Entity *tgt;
+    float dx, dy, dist;
+
+    if (!e->active) return;
+    if (e->hurt > 0.0f) e->hurt -= dt;
+    if (e->cooldown > 0.0f) e->cooldown -= dt;
+    if (e->muzzle > 0.0f) e->muzzle -= dt;
+    e->vx *= 0.88f;
+    e->vy *= 0.88f;
+    e->x += e->vx * dt;
+    e->y += e->vy * dt;
+
+    if (g_state != 0) return;
+    tgt = nearest_player_plane(e->x, e->y);
+    if (!tgt) return;
+    dx = tgt->x - e->x; dy = tgt->y - e->y;
+    dist = lenf(dx, dy);
+    e->aim = angle_lerp(e->aim, atan2f(dy, dx), clampf(dt * 4.0f, 0.0f, 1.0f));
+    if (dist < sp->range && e->cooldown <= 0.0f) {
+        float t = dist / sp->bulletSpeed;
+        float ang = atan2f(tgt->y + tgt->vy * t * 0.85f - e->y,
+                           tgt->x + tgt->vx * t * 0.85f - e->x);
+        float df = ang - e->aim;
+        int burst;
+        while (df >  PI_F) df -= 2.0f * PI_F;
+        while (df < -PI_F) df += 2.0f * PI_F;
+        if (fabsf(df) < 0.30f) {
+            for (burst = 0; burst < 3; burst++) {
+                Entity *b = spawn(T_BULLET);
+                if (!b) break;
+                {
+                    float a = ang + randf_range(-0.05f, 0.05f);
+                    float ca = cosf(a), sa = sinf(a);
+                    b->x = e->x + ca * (e->r + 12.0f);
+                    b->y = e->y + sa * (e->r + 12.0f);
+                    b->vx = ca * sp->bulletSpeed;
+                    b->vy = sa * sp->bulletSpeed;
+                    b->r = 5.0f;
+                    b->life = 1.15f;
+                    b->team = 1;
+                    b->damage = sp->damage * 0.6f;
+                    b->dmgAir = 12.0f;
+                    b->flak = 1;
+                    b->color = RGB32(255, 150, 80);
+                    b->update = upd_bullet;
+                }
+            }
+            e->cooldown = sp->fireCd * randf_range(1.3f, 1.8f);
+            e->muzzle = 0.07f;
+            muzzle_fx(e->x + cosf(e->aim) * (e->r + 18.0f),
+                      e->y + sinf(e->aim) * (e->r + 18.0f), e->aim, 0.85f);
+            if (g_shake < 1.0f) g_shake = 1.0f;
+        }
+    }
+}
+
+static void spawn_spaa(void)
+{
+    const TankSpec *sp = &g_specs[SPAA_SPEC];
+    Entity *t = spawn(T_TANK);
+    float x = 0.0f, y = 0.0f;
+    if (!t) return;
+    find_spot(&x, &y, sp->radius, 420.0f);
+    t->x = x; t->y = y;
+    t->r = sp->radius;
+    t->hp = (int)sp->hp;
+    t->maxHp = (int)sp->hp;
+    t->spec = SPAA_SPEC;
+    t->team = 1;
+    t->aim = randf_range(0.0f, 2.0f * PI_F);
+    t->heading = t->aim;
+    t->color = sp->body;
+    t->update = upd_spaa;
+    modules_init(t, sp->hp);
+}
+
+static void spawn_air_enemy(void)
+{
+    static const int order[6] = { 1, 2, 0, 3, 5, 4 };
+    int spec = order[g_airTier % 6];
+    Entity *ref = g_airPlayer ? g_airPlayer : (g_supPlane ? g_supPlane : NULL);
+    float cx = g_level->worldW * 0.5f, cy = g_level->worldH * 0.5f;
+    float ang, x, y;
+    Entity *e;
+
+    g_airTier++;
+    if (ref && ref->active) { cx = ref->x; cy = ref->y; }
+    ang = randf_range(0.0f, 2.0f * PI_F);
+    x = clampf(cx + cosf(ang) * 700.0f, 90.0f, g_level->worldW - 90.0f);
+    y = clampf(cy + sinf(ang) * 700.0f, 90.0f, g_level->worldH - 90.0f);
+    e = spawn_plane(spec, 1, x, y, atan2f(cy - y, cx - x));
+    if (e) { e->aiLife = 3.0f; e->throttle = 0.85f; }
+}
+
+static void destroy_plane(Entity *p)
+{
+    const PlaneSpec *ps;
+    if (!p || !p->active) return;
+    ps = &g_planes[p->spec];
+    explode(p->x, p->y, ps->body, 44, 520.0f, 10.0f);
+    explode(p->x, p->y, RGB32(255, 170, 80), 24, 380.0f, 5.0f);
+    ring_spawn(p->x, p->y, 8.0f, 150.0f, 0.55f, RGB32(255, 200, 130), 4.0f);
+    if (p->team == 1) {
+        g_flash = 0.14f;
+        g_score += ps->score;
+        g_kills++;
+        float_text_spawn(p->x, p->y - 26.0f, RGB32(255, 232, 130), 1, "+%d", ps->score);
+        kill(p);
+    } else if (p == g_airPlayer) {
+        g_flash = 0.22f;
+        kill(p);
+        g_airPlayer = NULL;
+        g_state = 1;
+    } else if (p == g_supPlane) {
+        g_flash = 0.22f;
+        kill(p);
+        g_supPlane = NULL;
+        g_airSupport = 0;
+        g_supCd = 15.0f;
+        hud_notice("AIRCRAFT LOST - BACK IN TANK", RGB32(255, 120, 90), 2.5f);
+    } else {
+        kill(p);
+    }
+}
+
+static void damage_plane(Entity *p, float dmg)
+{
+    if (!p || !p->active || g_state != 0) return;
+    if (dmg < 1.0f) dmg = 1.0f;
+    p->hp -= (int)dmg;
+    p->hurt = 0.12f;
+    if (p->team == 1)
+        float_text_spawn(p->x + randf_range(-8.0f, 8.0f), p->y - 20.0f,
+                         RGB32(255, 240, 200), 0, "-%d", (int)dmg);
+    if (p->hp <= 0) destroy_plane(p);
+}
+
+/* 坦克对局里按 F：起飞支援 / 返航回到坦克 */
+static void air_support_toggle(void)
+{
+    if (g_gameMode != GM_TANK || g_state != 0) return;
+    if (g_airSupport) {
+        if (g_supPlane && g_supPlane->active) { g_supPlane->active = 0; g_entCount--; }
+        g_supPlane = NULL;
+        g_airSupport = 0;
+        g_supCd = 8.0f;
+        hud_notice("BACK IN TANK", COLOR_ACCENT, 2.0f);
+        return;
+    }
+    if (!g_player || !g_player->active) return;
+    if (g_supCd > 0.0f) {
+        char b[48];
+        snprintf(b, sizeof(b), "AIR SUPPORT READY IN %.0fs", g_supCd);
+        hud_notice(b, RGB32(255, 214, 120), 1.5f);
+        return;
+    }
+    {
+        const PlaneSpec *ps = &g_planes[g_planeSel];
+        float hx = clampf(g_player->x + cosf(g_player->aim) * 260.0f, 120.0f, g_level->worldW - 120.0f);
+        float hy = clampf(g_player->y + sinf(g_player->aim) * 260.0f, 120.0f, g_level->worldH - 120.0f);
+        Entity *e = spawn_plane(g_planeSel, 0, hx, hy, g_player->aim);
+        char b[64];
+        if (!e) return;
+        e->throttle = 0.9f;
+        g_supPlane = e;
+        g_airSupport = 1;
+        g_airTier = 0;
+        g_airSpawnT = 2.0f;
+        snprintf(b, sizeof(b), "AIR SUPPORT: %s (%d)", ps->name, ps->year);
+        hud_notice(b, COLOR_ACCENT, 2.5f);
+    }
+}
+
+/* 空战模式里按 1-6 换飞机（血量百分比保留，同坦克换车） */
+static void player_switch_plane(int spec)
+{
+    Entity *p = g_airPlayer;
+    float ratio;
+    if (g_gameMode != GM_AIR) return;
+    if (spec < 0 || spec >= PLANE_COUNT) return;
+    g_planeSel = spec;
+    if (!p || !p->active || g_state != 0 || p->spec == spec) return;
+    ratio = (p->maxHp > 0) ? (float)p->hp / (float)p->maxHp : 1.0f;
+    p->spec = spec;
+    p->r = g_planes[spec].radius;
+    p->maxHp = (int)g_planes[spec].hp;
+    p->hp = (int)((float)p->maxHp * ratio + 0.5f);
+    if (p->hp < 1) p->hp = 1;
+    p->cooldown = 0.2f;
+    {
+        char b[64];
+        snprintf(b, sizeof(b), "SWITCHED TO %s (%d)", g_planes[spec].name, g_planes[spec].year);
+        hud_notice(b, COLOR_ACCENT, 2.0f);
+    }
+}
+
 /* =========================== 10. 全局更新 ================================ */
 
 static void camera_update(float dt)
@@ -2229,7 +2941,21 @@ static void camera_update(float dt)
     float tx, ty;
     int i, cnt = 0;
     float minx = 0.0f, maxx = 0.0f, miny = 0.0f, maxy = 0.0f;
+    Entity *fly = NULL;
     if (!g_level) return;
+
+    /* 空战模式 / 支援飞行：镜头跟着飞机走，并稍微往前带一点视野 */
+    if (g_gameMode == GM_AIR) fly = g_airPlayer;
+    else if (g_airSupport)    fly = g_supPlane;
+    if (fly && fly->active) {
+        tx = fly->x + fly->vx * 0.22f - WIN_W * 0.5f;
+        ty = fly->y + fly->vy * 0.22f - WIN_H * 0.5f;
+        tx = clampf(tx, 0.0f, maxf(0.0f, g_level->worldW - WIN_W));
+        ty = clampf(ty, 0.0f, maxf(0.0f, g_level->worldH - WIN_H));
+        g_camX = lerpf(g_camX, tx, clampf(dt * 6.0f, 0.0f, 1.0f));
+        g_camY = lerpf(g_camY, ty, clampf(dt * 6.0f, 0.0f, 1.0f));
+        return;
+    }
 
     for (i = 0; i < MAX_PLAYERS; i++) {
         Entity *p = g_players[i];
@@ -2320,11 +3046,40 @@ static void update_all(float dt)
 
     /* 场上永远最多 MAX_ENEMIES(2) 辆：只有打死一辆、空出位置，才会补刷下一辆 */
     g_enemyMax = MAX_ENEMIES;
-    if (g_state == 0) {
-        int alive = 0;
-        for (i = 0; i < MAX_ENTITIES; i++)
-            if (g_ent[i].active && g_ent[i].type == T_TANK) alive++;
+    if (g_supCd > 0.0f) g_supCd -= dt;
+    if (g_airSpawnT > 0.0f) g_airSpawnT -= dt;
+
+    if (g_gameMode == GM_AIR) {
+        /* 空战模式：天上最多同时 MAX_AIR_ENEMIES 架敌机，地上常驻 2 辆防空车 */
+        if (g_state == 0) {
+            int planes = 0, aa = 0, j;
+            for (i = 0; i < MAX_ENTITIES; i++) {
+                Entity *e = &g_ent[i];
+                if (!e->active) continue;
+                if (e->type == T_PLANE && e->team == 1) planes++;
+                if (e->type == T_TANK && e->spec == SPAA_SPEC) aa++;
+            }
+            if (g_airSpawnT <= 0.0f) {
+                if (planes < MAX_AIR_ENEMIES) { spawn_air_enemy(); g_airSpawnT = 1.8f; }
+                else if (aa < 2) { spawn_spaa(); g_airSpawnT = 6.0f; }
+            }
+            /* 防空车数量不够时即时补一辆（刚被打掉） */
+            for (j = aa; j < 2; j++) spawn_spaa();
+        }
+    } else if (g_state == 0) {
+        int alive = 0, foes = 0;
+        for (i = 0; i < MAX_ENTITIES; i++) {
+            Entity *e = &g_ent[i];
+            if (!e->active) continue;
+            if (e->type == T_TANK) alive++;
+            if (e->type == T_PLANE && e->team == 1) foes++;
+        }
         if (alive < g_enemyMax) spawn_enemy();
+        /* 玩家在天上开支援机：敌机会来拦截，最多 MAX_SUPPORT_FOES 架 */
+        if (g_airSupport && foes < MAX_SUPPORT_FOES && g_airSpawnT <= 0.0f) {
+            spawn_air_enemy();
+            g_airSpawnT = 2.6f;
+        }
     }
 
     camera_update(dt);
@@ -2752,6 +3507,28 @@ static void draw_tank_body(const Entity *e, const TankShape *sh, unsigned body, 
                        (k3 == 0) ? RGB32(255, 250, 215) : RGB32(255, 205, 120));
             }
         }
+
+        /* --- 载具小特征：BMPT / 防空车是双联装，CM25 是方盒导弹发射器 --- */
+        if (e->spec == BMPT_SPEC || e->spec == SPAA_SPEC) {
+            float off = sh->barW * 2.2f + 1.0f;
+            float bx = tx + ca * r * 0.75f - sa * off, by = ty + sa * r * 0.75f + ca * off;
+            float ex = tx + ca * sh->barrel - sa * off, ey = ty + sa * sh->barrel + ca * off;
+            sline(bx, by, ex, ey, sh->barW + 2.4f, RGB32(14, 14, 16));
+            sline(bx, by, ex, ey, sh->barW, shade(body, 0.72f * tint));
+            if (e->spec == SPAA_SPEC) {
+                float dx = tx - ca * r * 1.15f + sa * r * 0.65f;
+                float dy = ty - sa * r * 1.15f - ca * r * 0.65f;
+                fill_ellipse(dx, dy, r * 0.62f, r * 0.50f, shade(body, 1.18f * tint));
+                fill_ellipse(dx, dy, r * 0.30f, r * 0.24f, RGB32(40, 60, 70));
+            }
+        }
+        if (e->spec == CM25_SPEC) {
+            float bx = tx + ca * r * 0.70f, by = ty + sa * r * 0.70f;
+            float ex = tx + ca * (sh->barrel * 0.80f), ey = ty + sa * (sh->barrel * 0.80f);
+            sline(bx, by, ex, ey, sh->barW * 1.75f, RGB32(14, 14, 16));
+            sline(bx, by, ex, ey, sh->barW * 1.45f, shade(body, 0.84f * tint));
+            fill_ellipse(ex, ey, sh->barW * 0.40f, sh->barW * 0.40f, RGB32(205, 62, 52));
+        }
     }
 
     /* 挨打闪白 */
@@ -2860,6 +3637,132 @@ static void draw_bullet(const Entity *e)
     line_f(bx, by, bx - e->vx * 0.008f, by - e->vy * 0.008f, e->color);
     fill_ellipse(bx, by, e->r + 1.0f, e->r + 1.0f, RGB32(255, 236, 170));
     fill_ellipse(bx, by, e->r, e->r, RGB32(255, 252, 238));
+}
+
+/* ---------- 11.4 飞机绘制（俯视二战螺旋桨战机） ---------- */
+
+static void frame_pt(float sx, float sy, float ca, float sa, float lx, float ly, float *ox, float *oy)
+{
+    *ox = sx + lx * ca - ly * sa;
+    *oy = sy + lx * sa + ly * ca;
+}
+
+static void draw_plane(const Entity *e)
+{
+    const PlaneSpec *ps = &g_planes[e->spec];
+    float sx = TO_SX(e->x) + g_shakeX, sy = TO_SY(e->y) + g_shakeY;
+    float ca = cosf(e->heading), sa = sinf(e->heading);
+    float hl = e->r * 1.5f;
+    float hw = e->r * 0.24f;
+    float span = e->r * 2.0f;
+    float xs[8], ys[8];
+    unsigned body = (e->team == 1) ? shade(ps->body, 0.82f) : ps->body;
+    unsigned trim = ps->trim;
+    unsigned dark = shade(trim, 0.60f);
+    unsigned tip  = (e->team == 1) ? RGB32(214, 70, 58)
+                                   : mix_col(trim, RGB32(255, 255, 255), 0.25f);
+    float bankL = 1.0f + e->bank * 0.22f;      /* 左转右翼变短、左翼变长 */
+    float bankR = 1.0f - e->bank * 0.22f;
+
+    /* 影子：高空飞机投在地面的影子偏移大一点 */
+    fill_ellipse_blend(sx + 16.0f, sy + 22.0f, span * 0.86f, span * 0.52f, RGB32(0, 0, 0), 0.22f);
+
+    /* 主翼（左右两片，转弯时一边长一边短表现压坡度） */
+    frame_pt(sx, sy, ca, sa,  hl * 0.30f, 0.0f, &xs[0], &ys[0]);
+    frame_pt(sx, sy, ca, sa,  hl * 0.04f, span * 0.96f * bankL, &xs[1], &ys[1]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.20f, span * 0.92f * bankL, &xs[2], &ys[2]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.26f, 0.0f, &xs[3], &ys[3]);
+    poly_fill(xs, ys, 4, dark);
+    frame_pt(sx, sy, ca, sa,  hl * 0.26f, -span * 0.03f, &xs[0], &ys[0]);
+    frame_pt(sx, sy, ca, sa,  hl * 0.0f,  -span * 0.90f * bankR, &xs[1], &ys[1]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.24f, -span * 0.86f * bankR, &xs[2], &ys[2]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.30f, -span * 0.03f, &xs[3], &ys[3]);
+    poly_fill(xs, ys, 4, shade(body, 0.90f));
+    /* 翼尖识别色条 */
+    frame_pt(sx, sy, ca, sa,  hl * 0.08f, span * 0.94f * bankL, &xs[0], &ys[0]);
+    frame_pt(sx, sy, ca, sa,  hl * 0.00f, span * 0.70f * bankL, &xs[1], &ys[1]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.07f, span * 0.70f * bankL, &xs[2], &ys[2]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.08f, span * 0.92f * bankL, &xs[3], &ys[3]);
+    poly_fill(xs, ys, 4, tip);
+    frame_pt(sx, sy, ca, sa,  hl * 0.04f, -span * 0.68f * bankR, &xs[0], &ys[0]);
+    frame_pt(sx, sy, ca, sa,  hl * 0.00f, -span * 0.90f * bankR, &xs[1], &ys[1]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.12f, -span * 0.88f * bankR, &xs[2], &ys[2]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.12f, -span * 0.68f * bankR, &xs[3], &ys[3]);
+    poly_fill(xs, ys, 4, tip);
+
+    /* 尾翼 */
+    frame_pt(sx, sy, ca, sa, -hl * 0.70f, span * 0.36f, &xs[0], &ys[0]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.98f, span * 0.34f, &xs[1], &ys[1]);
+    frame_pt(sx, sy, ca, sa, -hl * 1.00f, 0.0f, &xs[2], &ys[2]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.70f, 0.0f, &xs[3], &ys[3]);
+    poly_fill(xs, ys, 4, dark);
+    frame_pt(sx, sy, ca, sa, -hl * 0.70f, 0.0f, &xs[0], &ys[0]);
+    frame_pt(sx, sy, ca, sa, -hl * 1.00f, 0.0f, &xs[1], &ys[1]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.98f, -span * 0.34f, &xs[2], &ys[2]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.70f, -span * 0.36f, &xs[3], &ys[3]);
+    poly_fill(xs, ys, 4, shade(body, 0.84f));
+
+    /* 机身 */
+    frame_pt(sx, sy, ca, sa,  hl * 1.00f, 0.0f, &xs[0], &ys[0]);
+    frame_pt(sx, sy, ca, sa,  hl * 0.58f, -hw, &xs[1], &ys[1]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.82f, -hw * 0.78f, &xs[2], &ys[2]);
+    frame_pt(sx, sy, ca, sa, -hl * 1.00f, -hw * 0.20f, &xs[3], &ys[3]);
+    frame_pt(sx, sy, ca, sa, -hl * 1.00f,  hw * 0.20f, &xs[4], &ys[4]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.82f,  hw * 0.78f, &xs[5], &ys[5]);
+    frame_pt(sx, sy, ca, sa,  hl * 0.58f,  hw, &xs[6], &ys[6]);
+    poly_fill(xs, ys, 7, dark);
+    frame_pt(sx, sy, ca, sa,  hl * 0.92f, 0.0f, &xs[0], &ys[0]);
+    frame_pt(sx, sy, ca, sa,  hl * 0.54f, -hw * 0.72f, &xs[1], &ys[1]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.80f, -hw * 0.52f, &xs[2], &ys[2]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.94f, 0.0f, &xs[3], &ys[3]);
+    frame_pt(sx, sy, ca, sa, -hl * 0.80f,  hw * 0.52f, &xs[4], &ys[4]);
+    frame_pt(sx, sy, ca, sa,  hl * 0.54f,  hw * 0.72f, &xs[5], &ys[5]);
+    poly_fill(xs, ys, 6, body);
+
+    /* 座舱盖 */
+    {
+        float gx, gy;
+        frame_pt(sx, sy, ca, sa, hl * 0.16f, 0.0f, &gx, &gy);
+        fill_ellipse(gx, gy, hl * 0.20f, hw * 0.62f, RGB32(120, 190, 220));
+        fill_ellipse(gx - ca * 2.0f, gy - sa * 2.0f, hl * 0.10f, hw * 0.34f, RGB32(210, 240, 250));
+    }
+    /* 机头螺旋桨：一圈模糊圆盘 + 两根飞速旋转的桨叶 */
+    {
+        float nx, ny, pa;
+        int k;
+        frame_pt(sx, sy, ca, sa, hl * 1.02f + 3.0f, 0.0f, &nx, &ny);
+        fill_ellipse_blend(nx, ny, e->r * 0.82f, e->r * 0.82f, RGB32(220, 225, 235), 0.18f);
+        pa = g_time * 46.0f + e->x * 0.05f;
+        for (k = 0; k < 2; k++) {
+            float a = pa + (float)k * PI_F * 0.5f;
+            float dx = cosf(a) * e->r * 0.95f, dy = sinf(a) * e->r * 0.95f;
+            line_f(nx - dx, ny - dy, nx + dx, ny + dy, RGB32(150, 156, 168));
+        }
+        fill_ellipse(nx, ny, 2.6f, 2.6f, RGB32(230, 230, 235));
+    }
+
+    /* 挨打闪白 */
+    if (e->hurt > 0.0f) {
+        float a = clampf(e->hurt / 0.12f, 0.0f, 1.0f) * 0.55f;
+        fill_ellipse_blend(sx, sy, span * 0.95f, span * 0.62f, RGB32(255, 255, 255), a);
+    }
+
+    /* 血条 + 名字：敌机一直显示，玩家机受伤才显示 */
+    if (e->maxHp > 0 && (e->team == 1 || e->hp < e->maxHp)) {
+        float ratio = (float)e->hp / (float)e->maxHp;
+        int w = 46;
+        int bx = (int)sx - w / 2;
+        int by = (int)sy - (int)e->r - 26;
+        int nw = (int)strlen(ps->name) * 7;
+        char lbl[40];
+        fill_rect_blend(bx - 1, by - 1, w + 2, 7, RGB32(0, 0, 0), 0.55f);
+        fill_rect(bx, by, (int)((float)w * clampf(ratio, 0.0f, 1.0f)), 4,
+                  (e->team == 1) ? RGB32(255, 110, 90) : RGB32(120, 230, 140));
+        fill_rect(bx + (int)((float)w * clampf(ratio, 0.0f, 1.0f)), by, 1, 4, RGB32(0, 0, 0));
+        rect_outline(bx - 1, by - 1, w + 2, 6, RGB32(40, 44, 52));
+        sprintf(lbl, "%s", ps->name);
+        draw_text((int)sx - nw / 2, by - 15, lbl, (e->team == 1) ? RGB32(255, 150, 130) : COLOR_ACCENT, -1);
+    }
 }
 
 /* 冲击波 / 水波光环：只涂圆环那一圈像素，按寿命淡出 */
@@ -2988,9 +3891,13 @@ static void draw_minimap(void)
         Entity *e = &g_ent[i];
         if (!e->active) continue;
         if (e->type == T_TANK) {
-            fill_rect(mx + (int)(e->x * s) - 2, my + (int)(e->y * s) - 2, 4, 4, e->color);
+            int c = (int)e->x * (int)s, r = (int)e->y * (int)s;
+            fill_rect(mx + c - 2, my + r - 2, 4, 4, e->color);
         } else if (e->type == T_PLAYER) {
             fill_rect(mx + (int)(e->x * s) - 3, my + (int)(e->y * s) - 3, 6, 6, e->color);
+        } else if (e->type == T_PLANE) {
+            fill_rect(mx + (int)(e->x * s) - 3, my + (int)(e->y * s) - 3, 6, 6,
+                      (e->team == 1) ? RGB32(255, 96, 84) : RGB32(255, 240, 140));
         }
     }
 
@@ -3033,11 +3940,93 @@ static void draw_module_panel_at(const Entity *p, int x0, int y0, int compact)
     }
 }
 
+/* ---------- 空战模式 HUD ---------- */
+static void draw_hud_air(void)
+{
+    char buf[160];
+    int i;
+    Entity *p = (g_airPlayer && g_airPlayer->active) ? g_airPlayer : NULL;
+    const PlaneSpec *ps = p ? &g_planes[p->spec] : &g_planes[g_planeSel];
+    float hr = p ? (float)p->hp / (float)p->maxHp : 0.0f;
+
+    hud_bar(0, 114, 0.55f);
+    hud_bar(WIN_H - 40, 40, 0.55f);
+
+    /* 飞机血量条 */
+    fill_rect(20, 20, 262, 16, RGB32(26, 30, 40));
+    fill_rect(21, 21, (int)(260.0f * clampf(hr, 0.0f, 1.0f)), 14,
+              (hr > 0.5f) ? RGB32(90, 220, 140)
+                          : (hr > 0.25f ? RGB32(250, 200, 90) : RGB32(255, 90, 90)));
+    rect_outline(20, 20, 262, 16, COLOR_DIM);
+    sprintf(buf, "%d/%d", p ? p->hp : 0, p ? p->maxHp : (int)ps->hp);
+    draw_text(292, 18, buf, COLOR_TEXT, 0);
+
+    sprintf(buf, "SCORE %d", g_score);
+    draw_text(392, 18, buf, COLOR_TEXT, 0);
+    sprintf(buf, "KILL %d", g_kills);
+    draw_text(524, 18, buf, COLOR_DIM, 0);
+
+    sprintf(buf, "MAP %d/%d  %s", g_levelIdx + 1, LEVEL_COUNT, g_level->name);
+    draw_text(20, 42, buf, COLOR_ACCENT, 0);
+    sprintf(buf, "PLANE %s (%d)  [1-6] SWITCH", ps->name, ps->year);
+    draw_text(250, 42, buf, COLOR_TEXT, 0);
+    draw_text(WIN_W - 316, 18, "A/D TURN - W/S SPEED - FIRE", COLOR_DIM, 0);
+    sprintf(buf, "%d x %d", (int)g_level->worldW, (int)g_level->worldH);
+    draw_text(WIN_W - 316, 42, buf, COLOR_DIM, -1);
+
+    if (g_pNoticeT[0] > 0.0f && g_pNotice[0][0]) {
+        int w = (int)strlen(g_pNotice[0]) * 8;
+        fill_rect_blend(WIN_W / 2 - w / 2 - 8, 120, w + 16, 20, RGB32(0, 0, 0), 0.45f);
+        draw_text(WIN_W / 2 - w / 2, 123, g_pNotice[0], g_pNoticeCol[0], 0);
+    }
+
+    /* 6 架飞机名单（当前这架高亮） */
+    {
+        int y0 = WIN_H - 40 - 24 - PLANE_COUNT * 18;
+        fill_rect_blend(12, y0 - 8, 330, PLANE_COUNT * 18 + 12, RGB32(8, 12, 18), 0.45f);
+        for (i = 0; i < PLANE_COUNT; i++) {
+            int sel = (p && p->spec == i) || (!p && g_planeSel == i);
+            sprintf(buf, "%d %-8s %d   HP %d   SPD %.0f", i + 1, g_planes[i].name,
+                    g_planes[i].year, (int)g_planes[i].hp, g_planes[i].speed);
+            draw_text(20, y0 + i * 18, buf, sel ? COLOR_ACCENT : RGB32(140, 152, 170), -1);
+        }
+    }
+
+    if (g_debug) {
+        int planes = 0, en = 0, bul = 0, par = 0;
+        for (i = 0; i < MAX_ENTITIES; i++) {
+            if (!g_ent[i].active) continue;
+            if (g_ent[i].type == T_PLANE) { planes++; if (g_ent[i].team == 1) en++; }
+            else if (g_ent[i].type == T_BULLET) bul++;
+        }
+        for (i = 0; i < MAX_PARTICLES; i++) if (g_par[i].active) par++;
+        sprintf(buf, "FPS %.1f  PLANE %d  ENEMY %d  BULLET %d  PARTICLE %d  CAM %.0f,%.0f",
+                g_fps, planes, en, bul, par, g_camX, g_camY);
+        draw_text(20, WIN_H - 30, buf, COLOR_ACCENT, -1);
+    } else {
+        sprintf(buf, "FPS %.1f   [TAB] map   [R] reset   [1-6] plane   [M] menu   [F1] debug   [ESC] quit", g_fps);
+        draw_text(20, WIN_H - 30, buf, COLOR_DIM, 0);
+    }
+
+    draw_minimap();
+
+    if (g_state == 1) {
+        fill_rect_blend(0, 0, WIN_W, WIN_H, RGB32(0, 0, 0), 0.62f);
+        draw_text(WIN_W / 2 - 104, WIN_H / 2 - 60, "GAME OVER", RGB32(255, 90, 90), 1);
+        sprintf(buf, "SCORE %d   KILL %d", g_score, g_kills);
+        draw_text(WIN_W / 2 - 90, WIN_H / 2 + 6, buf, COLOR_TEXT, 0);
+        draw_text(WIN_W / 2 - 230, WIN_H / 2 + 42,
+                  "press R to restart  /  M to menu  /  TAB to change map", COLOR_DIM, 0);
+    }
+}
+
 static void draw_hud(void)
 {
     char buf[160];
     int i;
     Entity *p = (g_player && g_player->active) ? g_player : NULL;
+
+    if (g_gameMode == GM_AIR) { draw_hud_air(); return; }
 
     hud_bar(0, 114, 0.55f);
     hud_bar(WIN_H - 40, 40, 0.55f);
@@ -3100,7 +4089,7 @@ static void draw_hud(void)
                     g_fps, tanks, g_enemyMax, bul, par, g_wallCount, g_tuftCount, g_camX, g_camY);
             draw_text(20, WIN_H - 30, buf, COLOR_ACCENT, -1);
         } else {
-            sprintf(buf, "FPS %.1f   [TAB] map   [R] reset   [1-5] P1 vehicle   [M] menu   [F1] debug   [ESC] quit", g_fps);
+            sprintf(buf, "FPS %.1f   [TAB] map   [R] reset   [1-8] P1 vehicle   [F] P1 air support   [M] menu   [F1] debug   [ESC] quit", g_fps);
             draw_text(20, WIN_H - 30, buf, COLOR_DIM, 0);
         }
 
@@ -3163,6 +4152,33 @@ static void draw_hud(void)
     /* 玩家 5 个模块的耐久面板 */
     draw_module_panel_at(p, 20, 60, 0);
 
+    /* 空中支援状态面板（挪到模块面板下方，避免和右上角地图尺寸文字重叠） */
+    {
+        const PlaneSpec *aps = &g_planes[g_planeSel];
+        int ax0 = 20, ay0 = 140;
+        fill_rect_blend(ax0 - 6, ay0 - 22, 340, 50, RGB32(10, 14, 20), 0.45f);
+        if (g_airSupport && g_supPlane && g_supPlane->active) {
+            float phr = (float)g_supPlane->hp / (float)g_supPlane->maxHp;
+            sprintf(buf, "AIR SUPPORT  %s (%d)  %d/%d", aps->name, aps->year,
+                    g_supPlane->hp, g_supPlane->maxHp);
+            draw_text(ax0, ay0 - 20, buf, COLOR_ACCENT, 0);
+            fill_rect(ax0, ay0, 180, 10, RGB32(26, 30, 40));
+            fill_rect(ax0 + 1, ay0 + 1, (int)(178.0f * clampf(phr, 0.0f, 1.0f)), 8,
+                      (phr > 0.5f) ? RGB32(90, 220, 140) : RGB32(255, 110, 90));
+            rect_outline(ax0, ay0, 180, 10, COLOR_DIM);
+            draw_text(ax0 + 190, ay0 - 4, "[F] RETURN", RGB32(255, 214, 120), 0);
+        } else {
+            sprintf(buf, "[F] AIR SUPPORT: %s (%d)", aps->name, aps->year);
+            draw_text(ax0, ay0 - 20, buf, COLOR_TEXT, 0);
+            if (g_supCd > 0.0f) {
+                sprintf(buf, "READY IN %.1fs", g_supCd);
+                draw_text(ax0, ay0, buf, RGB32(255, 214, 120), 0);
+            } else {
+                draw_text(ax0, ay0, "READY - press F to take off", COLOR_ACCENT, 0);
+            }
+        }
+    }
+
     /* 玩家最近一条模块提示（比如 TRACKS DESTROYED!） */
     if (g_pNoticeT[0] > 0.0f && g_pNotice[0][0]) {
         int w = (int)strlen(g_pNotice[0]) * 8;
@@ -3182,7 +4198,7 @@ static void draw_hud(void)
                 g_fps, tanks, g_enemyMax, bul, par, g_wallCount, g_tuftCount, g_camX, g_camY);
         draw_text(20, WIN_H - 30, buf, COLOR_ACCENT, -1);
     } else {
-        sprintf(buf, "FPS %.1f   [TAB] map   [R] reset   [1-5] vehicle   [M] menu   [F1] debug   [ESC] quit", g_fps);
+        sprintf(buf, "FPS %.1f   [TAB] map   [R] reset   [1-8] vehicle   [F] air support   [M] menu   [F1] debug   [ESC] quit", g_fps);
         draw_text(20, WIN_H - 30, buf, COLOR_DIM, 0);
     }
 
@@ -3230,6 +4246,19 @@ static void render(void)
         if (!e->active || e->type != T_BULLET) continue;
         draw_bullet(e);
     }
+    /* 飞机：先画敌机，再画玩家机，保证自己那架在最上层 */
+    for (i = 0; i < MAX_ENTITIES; i++) {
+        Entity *e = &g_ent[i];
+        if (!e->active || e->type != T_PLANE || e->team != 1) continue;
+        if (!in_view(e->x, e->y, 160.0f)) continue;
+        draw_plane(e);
+    }
+    for (i = 0; i < MAX_ENTITIES; i++) {
+        Entity *e = &g_ent[i];
+        if (!e->active || e->type != T_PLANE || e->team != 0) continue;
+        if (!in_view(e->x, e->y, 160.0f)) continue;
+        draw_plane(e);
+    }
     for (i = 0; i < MAX_PLAYERS; i++) {
         Entity *pl = g_players[i];
         unsigned trim;
@@ -3251,6 +4280,16 @@ static void render(void)
             if (!pl || !pl->active || pl->type != T_PLAYER) continue;
             hr = (g_pMaxHp[k] > 0) ? (float)g_pHp[k] / (float)g_pMaxHp[k] : 1.0f;
             if (hr < worst) worst = hr;
+        }
+        if (g_airPlayer && g_airPlayer->active && g_airPlayer->maxHp > 0) {
+            float hr = (float)g_airPlayer->hp / (float)g_airPlayer->maxHp;
+            if (hr < worst) worst = hr;
+        }
+        if (g_airSupport && g_supPlane && g_supPlane->active && g_supPlane->maxHp > 0) {
+            float hr = (float)g_supPlane->hp / (float)g_supPlane->maxHp;
+            if (hr < 0.25f) {           /* 支援机残血也闪红框提示快没油了 */
+                if (hr < worst) worst = hr;
+            }
         }
         if (worst < 0.25f) {
             float pulse = 0.55f + 0.45f * sinf(g_time * 7.0f);
@@ -3292,20 +4331,22 @@ static void render_menu(void)
             blend_px(x, y, RGB32(8, 12, 18), 0.72f);
 
     /* 装饰框 */
-    rect_outline(140, 84, WIN_W - 280, WIN_H - 168, RGB32(80, 220, 200));
-    rect_outline(146, 90, WIN_W - 292, WIN_H - 180, RGB32(40, 92, 92));
+    rect_outline(140, 60, WIN_W - 280, WIN_H - 122, RGB32(80, 220, 200));
+    rect_outline(146, 66, WIN_W - 292, WIN_H - 134, RGB32(40, 92, 92));
 
     /* 标题（中文走宽字符字体，不然 UTF-8 会乱码） */
-    draw_text_w_c(WIN_W / 2, 112, L"嗯...我也不知道起什么名字好", RGB32(235, 244, 255), 1);
-    draw_text_c(WIN_W / 2, 172, "MiniEngine 4.0  -  MODULAR TANKS", COLOR_ACCENT, 0);
+    draw_text_w_c(WIN_W / 2, 100, L"嗯...我也不知道起什么名字好", RGB32(235, 244, 255), 1);
+    draw_text_c(WIN_W / 2, 162, "MiniEngine 4.0  -  MODULAR TANKS + AIR COMBAT", COLOR_ACCENT, 0);
 
-    /* 两个选项按钮 */
-    for (k = 0; k < 2; k++) {
-        int by = (k == 0) ? MENU_Y1 : MENU_Y2;
+    /* 三个选项按钮：单机 / 双人 / 空战 */
+    for (k = 0; k < 3; k++) {
+        int by = (k == 0) ? MENU_Y1 : (k == 1 ? MENU_Y2 : MENU_Y3);
         int sel = (g_menuSel == k);
         unsigned edge = sel ? RGB32(110, 240, 215) : RGB32(70, 82, 100);
         unsigned bgc  = sel ? RGB32(26, 62, 70) : RGB32(20, 26, 36);
-        const wchar_t *label = (k == 0) ? L"单机模式    SINGLE PLAYER" : L"双人模式    TWO PLAYERS";
+        const wchar_t *label = (k == 0) ? L"单机模式    SINGLE PLAYER"
+                              : (k == 1 ? L"双人模式    TWO PLAYERS"
+                                        : L"空战模式    AIR COMBAT (6 WWII planes)");
 
         fill_rect(MENU_BX, by, MENU_BW, MENU_BH, bgc);
         if (sel) fill_rect(MENU_BX, by, 10, MENU_BH, RGB32(110, 240, 215));
@@ -3314,45 +4355,57 @@ static void render_menu(void)
             int a = (int)(40.0f + 60.0f * pul);
             rect_outline(MENU_BX - 3, by - 3, MENU_BW + 6, MENU_BH + 6, RGB32(a, 200, a + 60 > 255 ? 255 : a + 60));
         }
-        draw_text_w(MENU_BX + 34, by + 30, label, sel ? RGB32(255, 255, 255) : COLOR_TEXT, 0);
+        draw_text_w(MENU_BX + 34, by + 26, label, sel ? RGB32(255, 255, 255) : COLOR_TEXT, 0);
     }
 
     /* 当前选中项的说明 */
     {
         const wchar_t *cur = (g_menuSel == 0)
-            ? L"单机模式：一个人打坦克，地图上最多同时 2 辆敌车，打爆一辆才补一辆。"
-            : L"双人模式：两个人一起打 AI，P1 蓝色中型坦克，P2 橙色步战车。";
-        draw_text_w_c(WIN_W / 2, 520, cur, RGB32(190, 204, 222), -1);
+            ? L"单机模式：一个人开坦克，场上最多同时 2 辆敌车；按 F 能叫飞机来空中支援。"
+            : (g_menuSel == 1
+                ? L"双人模式：两个人一起打 AI，P1 蓝色中型坦克，P2 橙色步战车，P1 也能按 F 叫支援。"
+                : L"空战模式：6 架 1940 年代战机狗斗，按 1-6 换飞机，地上还有敌方防空车打你。");
+        draw_text_w_c(WIN_W / 2, 552, cur, RGB32(190, 204, 222), -1);
     }
 
-    draw_text_w_c(WIN_W / 2, 588, L"W / S 或 ↑ / ↓ 选择      ENTER 或 鼠标左键 开始      ESC 退出", COLOR_DIM, -1);
-    draw_text_w_c(WIN_W / 2, 624, L"提示：游戏中按 M 可以随时回到这个主界面", RGB32(120, 150, 150), -1);
+    draw_text_w_c(WIN_W / 2, 586, L"W / S 或 ↑ / ↓ 选择      ENTER 或 鼠标左键 开始      1 / 2 / 3 直选      ESC 退出", COLOR_DIM, -1);
+    draw_text_w_c(WIN_W / 2, 612, L"提示：游戏中按 M 可以随时回到这个主界面", RGB32(120, 150, 150), -1);
 }
 
 /* =========================== 12. 帧驱动 ================================== */
 
-/* 主菜单里按下确认：根据选项开始游戏 */
+/* 主菜单里按下确认：根据选项开始游戏
+ *   0 单机坦克 / 1 双人坦克 / 2 空战模式 */
 static void start_game_mode(int sel)
 {
-    g_menuSel = (sel == 1) ? 1 : 0;
-    g_numPlayers = g_menuSel + 1;
+    if (sel < 0 || sel > 2) sel = 0;
+    g_menuSel = sel;
+    if (g_menuSel == 2) {
+        g_gameMode = GM_AIR;
+        g_numPlayers = 1;
+    } else {
+        g_gameMode = GM_TANK;
+        g_numPlayers = g_menuSel + 1;
+    }
     reset_game();                /* reset_game 会把 g_menu 清 0，直接进入游戏 */
 }
 
 /* 主菜单输入（每显示帧处理一次）：
- *   W / S 或 ↑ / ↓ 选择，ENTER / 空格 / 鼠标左键 确认，1 / 2 直接选单机 / 双人 */
+ *   W / S 或 ↑ / ↓ 在 3 个选项里循环选，ENTER / 空格 / 鼠标左键 确认，1 / 2 / 3 直选 */
 static void handle_menu_input(void)
 {
     static int lastMX = -1, lastMY = -1;
     int hover = -1;
     int moved = 0;
 
-    if (key_pressed('W') || key_pressed(VK_UP))   g_menuSel = 0;
-    if (key_pressed('S') || key_pressed(VK_DOWN)) g_menuSel = 1;
+    if (g_menuSel < 0 || g_menuSel > 2) g_menuSel = 0;
+    if (key_pressed('W') || key_pressed(VK_UP))   g_menuSel = (g_menuSel + 2) % 3;
+    if (key_pressed('S') || key_pressed(VK_DOWN)) g_menuSel = (g_menuSel + 1) % 3;
 
     if (g_mouseX >= MENU_BX && g_mouseX <= MENU_BX + MENU_BW) {
         if (g_mouseY >= MENU_Y1 && g_mouseY <= MENU_Y1 + MENU_BH) hover = 0;
         if (g_mouseY >= MENU_Y2 && g_mouseY <= MENU_Y2 + MENU_BH) hover = 1;
+        if (g_mouseY >= MENU_Y3 && g_mouseY <= MENU_Y3 + MENU_BH) hover = 2;
     }
     /* 只有鼠标真的动了才用悬停改选项，免得鼠标停在按钮上时键盘选不动 */
     if (lastMX < 0) {
@@ -3366,10 +4419,11 @@ static void handle_menu_input(void)
     {
         int clickOk = mouse_pressed() && hover >= 0;
         if (key_pressed(VK_RETURN) || key_pressed(VK_SPACE) ||
-            clickOk || key_pressed('1') || key_pressed('2')) {
+            clickOk || key_pressed('1') || key_pressed('2') || key_pressed('3')) {
             int sel = g_menuSel;
             if (key_pressed('1')) sel = 0;
             if (key_pressed('2')) sel = 1;
+            if (key_pressed('3')) sel = 2;
             if (clickOk) sel = hover;
             start_game_mode(sel);
         }
@@ -3386,13 +4440,28 @@ static void handle_hotkeys(void)
         g_levelIdx = (g_levelIdx + 1) % LEVEL_COUNT;
         reset_game();
     }
-    /* 1..5 切换 P1 载具：轻 / 中 / 重 / 狙 / 步战车 */
-    if (key_pressed('1')) player_switch_vehicle(0);
-    if (key_pressed('2')) player_switch_vehicle(1);
-    if (key_pressed('3')) player_switch_vehicle(2);
-    if (key_pressed('4')) player_switch_vehicle(3);
-    if (key_pressed('5')) player_switch_vehicle(4);
-    /* M：随时回主菜单（再选单机 / 双人） */
+    if (g_gameMode == GM_AIR) {
+        /* 空战模式：1-6 换飞机（6 架二战飞机） */
+        if (key_pressed('1')) player_switch_plane(0);
+        if (key_pressed('2')) player_switch_plane(1);
+        if (key_pressed('3')) player_switch_plane(2);
+        if (key_pressed('4')) player_switch_plane(3);
+        if (key_pressed('5')) player_switch_plane(4);
+        if (key_pressed('6')) player_switch_plane(5);
+    } else {
+        /* 1..8 切换 P1 载具：轻 / 中 / 重 / 狙 / 步战车 / BMPT / CM25 / 防空车 */
+        if (key_pressed('1')) player_switch_vehicle(0);
+        if (key_pressed('2')) player_switch_vehicle(1);
+        if (key_pressed('3')) player_switch_vehicle(2);
+        if (key_pressed('4')) player_switch_vehicle(3);
+        if (key_pressed('5')) player_switch_vehicle(4);
+        if (key_pressed('6')) player_switch_vehicle(5);
+        if (key_pressed('7')) player_switch_vehicle(6);
+        if (key_pressed('8')) player_switch_vehicle(7);
+        /* F：坦克对局中途起飞支援机 / 返航回到坦克 */
+        if (key_pressed('F')) air_support_toggle();
+    }
+    /* M：随时回主菜单（再选单机 / 双人 / 空战） */
     if (key_pressed('M')) {
         g_menu = 1;
         g_menuSel = 0;
@@ -3450,7 +4519,7 @@ static int check_invariants(const char *tag)
         if (!e->active) continue;
         if (e->type == T_BULLET) continue;
         if (e->x != e->x || e->y != e->y) nan++;
-        if (point_in_wall(e->x, e->y)) bad++;
+        if (e->type != T_PLANE && point_in_wall(e->x, e->y)) bad++;   /* 飞机在天上，不跟墙碰撞 */
         if (e->x < e->r - 0.5f || e->x > g_level->worldW - e->r + 0.5f ||
             e->y < e->r - 0.5f || e->y > g_level->worldH - e->r + 0.5f) oob++;
     }
@@ -3871,6 +4940,252 @@ int main(void)
             for (k = 0; k < MAX_FLOATS; k++) if (g_flt[k].active) nf++;
             printf("特效残留后 reset: ring=%d float=%d (应为 0/0)\n", nr, nf);
             if (nr || nf) ok = 0;
+        }
+
+        /* (8) 4.2 新增：BMPT / CM25 / 防空车、放大 + 两张新图、6 架飞机、空战模式、坦克局空中支援 */
+        {
+            int k, j;
+            Entity *plane = NULL;
+
+            /* 8.1 地图数量与尺寸 */
+            printf("地图总数: %d (应为 5)  世界尺寸: %.0f x %.0f (应 >= 3600 x 2400)\n",
+                   LEVEL_COUNT, g_levels[0].worldW * LEVEL_SCALE, g_levels[0].worldH * LEVEL_SCALE);
+            if (LEVEL_COUNT != 5) ok = 0;
+            if (g_levels[0].worldW * LEVEL_SCALE < 3600.0f || g_levels[0].worldH * LEVEL_SCALE < 2400.0f) ok = 0;
+
+            /* 8.2 三型新载具（BMPT / CM25 / 防空车） */
+            g_gameMode = GM_TANK;
+            g_numPlayers = 1;
+            g_levelIdx = 0;
+            reset_game();
+            for (k = 0; k < 3; k++) {
+                int spec = BMPT_SPEC + k;
+                player_switch_vehicle(spec);
+                printf("新载具 %d %s: hp=%d/%d r=%.0f\n", spec + 1, g_specs[spec].name,
+                       g_pHp[0], g_pMaxHp[0], g_player ? g_player->r : 0.0f);
+                if (!g_player || g_player->spec != spec) ok = 0;
+                if (g_player && g_player->r != g_specs[spec].radius) ok = 0;
+            }
+
+            /* 8.3 主菜单按 3 进入空战模式 */
+            memset(g_key, 0, sizeof(g_key));
+            memset(g_keyPrev, 0, sizeof(g_keyPrev));
+            g_menu = 1; g_menuSel = 0;
+            g_key['3'] = 1; g_keyPrev['3'] = 0;
+            handle_menu_input();
+            {
+                int en = 0, aa = 0, pl = 0;
+                for (k = 0; k < MAX_ENTITIES; k++) {
+                    Entity *e = &g_ent[k];
+                    if (!e->active) continue;
+                    if (e->type == T_PLANE && e->team == 1) en++;
+                    if (e->type == T_PLANE && e->team == 0) pl++;
+                    if (e->type == T_TANK && e->spec == SPAA_SPEC) aa++;
+                }
+                printf("菜单按3进空战: menu=%d mode=%d 玩家机=%d 敌机=%d 防空车=%d (应 0/1/1/3/2)\n",
+                       g_menu, g_gameMode, pl, en, aa);
+                if (g_menu != 0 || g_gameMode != GM_AIR || pl != 1 || en != MAX_AIR_ENEMIES || aa != 2) ok = 0;
+                if (!g_airPlayer || !g_airPlayer->active) ok = 0;
+            }
+
+            /* 8.4 6 架飞机：年份都在 1940 年代附近、1-6 都能换、血量百分比保留 */
+            for (k = 0; k < PLANE_COUNT; k++) {
+                printf("飞机 %d %-8s %d  hp=%.0f spd=%.0f\n", k + 1, g_planes[k].name,
+                       g_planes[k].year, g_planes[k].hp, g_planes[k].speed);
+                if (g_planes[k].year < 1935 || g_planes[k].year > 1946) ok = 0;
+            }
+            if (PLANE_COUNT != 6) ok = 0;
+            if (g_airPlayer) {
+                float ratio0, ratio1;
+                g_airPlayer->hp = g_airPlayer->maxHp / 2;
+                ratio0 = (float)g_airPlayer->hp / (float)g_airPlayer->maxHp;
+                for (k = 0; k < PLANE_COUNT; k++) {
+                    if (g_airPlayer->spec == k) continue;
+                    player_switch_plane(k);
+                    ratio1 = (float)g_airPlayer->hp / (float)g_airPlayer->maxHp;
+                    printf("  切飞机 %d -> %s (%d): hp=%d/%d spec=%d\n", k + 1, g_planes[k].name,
+                           g_planes[k].year, g_airPlayer->hp, g_airPlayer->maxHp, g_airPlayer->spec);
+                    if (g_airPlayer->spec != k || g_airPlayer->maxHp != (int)g_planes[k].hp) ok = 0;
+                    if (fabsf(ratio1 - ratio0) > 0.03f) ok = 0;
+                }
+            } else ok = 0;
+
+            /* 8.5 飞行操控：按住 D 机头右转，按住空格能开火打出 team0 子弹 */
+            reset_game();
+            plane = g_airPlayer;
+            if (plane && plane->active) {
+                float h0 = plane->heading;
+                int fireBul = 0;
+                plane->hp = plane->maxHp = 500;
+                memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                g_mouseDown = 0; g_mousePrev = 0;
+                g_key['D'] = 1; g_keyPrev['D'] = 0;
+                for (j = 0; j < 30; j++) { g_keyPrev['D'] = g_key['D']; engine_frame(FIXED_DT); }
+                printf("按住D 0.5s: 机头转了 %.2f rad (应 > 0.3)\n", plane->heading - h0);
+                if (plane->heading - h0 < 0.3f) ok = 0;
+
+                memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                g_key[VK_SPACE] = 1; g_keyPrev[VK_SPACE] = 0;
+                for (j = 0; j < 8; j++) {
+                    int q;
+                    g_keyPrev[VK_SPACE] = g_key[VK_SPACE];
+                    engine_frame(FIXED_DT);
+                    for (q = 0; q < MAX_ENTITIES; q++)
+                        if (g_ent[q].active && g_ent[q].type == T_BULLET && g_ent[q].team == 0) fireBul++;
+                }
+                printf("空中按住空格: 打出 team0 子弹=%d (必须 > 0)\n", fireBul);
+                if (fireBul <= 0) ok = 0;
+                memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+            } else { ok = 0; printf("空战模式没有玩家飞机!\n"); }
+
+            /* 8.6 击落敌机：加分、记击杀、过一会儿会补刷 */
+            {
+                Entity *foe = NULL;
+                int kills0 = g_kills, score0 = g_score, enNow = 0;
+                for (k = 0; k < MAX_ENTITIES; k++)
+                    if (g_ent[k].active && g_ent[k].type == T_PLANE && g_ent[k].team == 1) { foe = &g_ent[k]; break; }
+                if (foe) {
+                    int sc = g_planes[foe->spec].score;
+                    destroy_plane(foe);
+                    printf("击落敌机 %s: 击杀+%d 分数+%d (应 1/%d)\n", g_planes[foe->spec].name,
+                           g_kills - kills0, g_score - score0, sc);
+                    if (g_kills != kills0 + 1 || g_score != score0 + sc) ok = 0;
+                } else { ok = 0; printf("空战模式找不到敌机!\n"); }
+                for (j = 0; j < 240 && enNow == 0; j++) {
+                    engine_frame(FIXED_DT);
+                    for (k = 0; k < MAX_ENTITIES; k++)
+                        if (g_ent[k].active && g_ent[k].type == T_PLANE && g_ent[k].team == 1) enNow++;
+                }
+                printf("击落后 4 秒内补刷敌机: %d (必须 > 0)\n", enNow);
+                if (enNow <= 0) ok = 0;
+            }
+
+            /* 8.7 防空车会打飞机：把玩家机挪到防空车射程内，必须打出 flak 炮弹 */
+            reset_game();
+            plane = g_airPlayer;
+            if (plane) {
+                Entity *aaT = NULL;
+                int flakSeen = 0;
+                plane->hp = plane->maxHp = 500;
+                for (k = 0; k < MAX_ENTITIES; k++)
+                    if (g_ent[k].active && g_ent[k].type == T_TANK && g_ent[k].spec == SPAA_SPEC) { aaT = &g_ent[k]; break; }
+                if (aaT) {
+                    plane->x = clampf(aaT->x + 260.0f, 60.0f, g_level->worldW - 60.0f);
+                    plane->y = aaT->y;
+                    plane->heading = PI_F * 0.5f;
+                    g_camX = clampf(plane->x - WIN_W * 0.5f, 0.0f, g_level->worldW - WIN_W);
+                    g_camY = clampf(plane->y - WIN_H * 0.5f, 0.0f, g_level->worldH - WIN_H);
+                    for (j = 0; j < 150 && !flakSeen; j++) {
+                        int q;
+                        engine_frame(FIXED_DT);
+                        for (q = 0; q < MAX_ENTITIES; q++)
+                            if (g_ent[q].active && g_ent[q].type == T_BULLET && g_ent[q].flak) { flakSeen = 1; break; }
+                    }
+                    printf("防空车对空开火: flak 炮弹=%s (必须打出)\n", flakSeen ? "YES" : "NO");
+                    if (!flakSeen) ok = 0;
+                } else { ok = 0; printf("空战模式找不到防空车!\n"); }
+            }
+
+            /* 8.8 空战截图：摆好敌机、防空车、开火效果 */
+            g_planeSel = 3;
+            reset_game();
+            plane = g_airPlayer;
+            if (plane) {
+                Entity *foe = NULL, *aaT = NULL;
+                plane->hp = plane->maxHp = (int)g_planes[plane->spec].hp;
+                plane->heading = -0.35f; plane->aim = plane->heading;
+                for (k = 0; k < MAX_ENTITIES; k++) {
+                    Entity *e = &g_ent[k];
+                    if (!e->active) continue;
+                    if (e->type == T_PLANE && e->team == 1 && !foe) foe = e;
+                    else if (e->type == T_TANK && e->spec == SPAA_SPEC && !aaT) aaT = e;
+                }
+                if (foe) { foe->x = plane->x + 260.0f; foe->y = plane->y - 120.0f; foe->heading = 2.3f; foe->aiLife = 3.0f; }
+                if (aaT) { aaT->x = plane->x - 200.0f; aaT->y = plane->y + 190.0f; aaT->aim = atan2f(plane->y - aaT->y, plane->x - aaT->x); }
+                g_pNoticeT[0] = 1.6f;
+                snprintf(g_pNotice[0], sizeof(g_pNotice[0]), "AIR COMBAT - P-51 (1942)");
+                g_pNoticeCol[0] = COLOR_ACCENT;
+                g_flash = 0.0f; g_shake = 0.0f; g_shakeX = g_shakeY = 0.0f;
+                plane->muzzle = 0.065f; plane->cooldown = 0.02f;
+                g_mouseDown = 1; g_mousePrev = 0;
+                engine_frame(FIXED_DT);
+                g_mouseDown = 0; g_mousePrev = 0;
+                g_flash = 0.0f; g_shake = 0.0f; g_shakeX = g_shakeY = 0.0f;
+                g_camX = clampf(plane->x - WIN_W * 0.5f + 40.0f, 0.0f, g_level->worldW - WIN_W);
+                g_camY = clampf(plane->y - WIN_H * 0.5f - 20.0f, 0.0f, g_level->worldH - WIN_H);
+                render();
+                save_bmp("selftest_air.bmp");
+                printf("空战状态[air] "); ok = check_invariants("air") && ok;
+            }
+
+            /* 8.9 坦克对局中途按 F 起飞支援：地面敌人停火；IL-2 对地扫射能伤到敌车；再按 F 回坦克 */
+            g_gameMode = GM_TANK;
+            g_numPlayers = 1;
+            g_levelIdx = 0;
+            g_planeSel = 4;
+            reset_game();
+            if (g_player) {
+                Entity *sup = NULL, *tgtT = NULL;
+                int k0, s0, tankHit = 0, supportBul = 0;
+                g_player->hp = 500; g_player->maxHp = 500; g_pHp[0] = 500; g_pMaxHp[0] = 500;
+                air_support_toggle();
+                sup = g_supPlane;
+                printf("按F呼叫支援: airSupport=%d 支援机=%s\n", g_airSupport, sup ? g_planes[sup->spec].name : "none");
+                if (!g_airSupport || !sup || sup->spec != 4) ok = 0;
+                if (nearest_player(g_player->x, g_player->y) != NULL) { ok = 0; printf("支援时地面坦克还在被瞄准!\n"); }
+                for (k = 0; k < MAX_ENTITIES; k++)
+                    if (g_ent[k].active && g_ent[k].type == T_TANK && g_ent[k].spec != SPAA_SPEC) { tgtT = &g_ent[k]; break; }
+                if (sup && tgtT) {
+                    sup->x = g_player->x; sup->y = g_player->y - 300.0f;
+                    sup->heading = 0.0f; sup->aim = 0.0f; sup->throttle = 0.4f; sup->hp = sup->maxHp = 500;
+                    tgtT->x = sup->x + 170.0f; tgtT->y = sup->y;
+                    tgtT->hp = tgtT->maxHp = 400; tgtT->vx = tgtT->vy = 0.0f;
+                    tgtT->update = NULL;      /* 测试时让它站住不动，保证打得中 */
+                    k0 = tgtT->hp;
+                    s0 = g_score;
+                    memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                    g_key[VK_SPACE] = 1; g_keyPrev[VK_SPACE] = 0;
+                    for (j = 0; j < 45 && tgtT->active; j++) {
+                        int q;
+                        g_keyPrev[VK_SPACE] = g_key[VK_SPACE];
+                        engine_frame(FIXED_DT);
+                        for (q = 0; q < MAX_ENTITIES; q++)
+                            if (g_ent[q].active && g_ent[q].type == T_BULLET && g_ent[q].team == 0) supportBul++;
+                    }
+                    tankHit = (k0 - tgtT->hp) + (tgtT->active ? 0 : k0);
+                    printf("支援机 IL-2 扫射地面: 打出 team0 子弹=%d 敌车掉血/击毁=%d 分数+%d (必须 > 0)\n",
+                           supportBul, tankHit, g_score - s0);
+                    if (supportBul <= 0 || tankHit <= 0) ok = 0;
+                } else { ok = 0; printf("支援测试找不到目标!\n"); }
+                memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+
+                /* 支援画面截图 */
+                if (g_supPlane && g_supPlane->active) {
+                    Entity *v = NULL;
+                    for (k = 0; k < MAX_ENTITIES; k++)
+                        if (g_ent[k].active && g_ent[k].type == T_TANK) { v = &g_ent[k]; break; }
+                    g_supPlane->x = g_player->x + 190.0f; g_supPlane->y = g_player->y - 150.0f;
+                    g_supPlane->heading = -0.4f; g_supPlane->aim = -0.4f; g_supPlane->throttle = 0.4f; g_supPlane->muzzle = 0.06f;
+                    if (v) { v->x = g_player->x + 330.0f; v->y = g_player->y - 60.0f; v->update = NULL; }
+                    g_flash = 0.0f; g_shake = 0.0f; g_shakeX = g_shakeY = 0.0f;
+                    g_camX = clampf(g_player->x - WIN_W * 0.5f + 120.0f, 0.0f, g_level->worldW - WIN_W);
+                    g_camY = clampf(g_player->y - WIN_H * 0.5f - 40.0f, 0.0f, g_level->worldH - WIN_H);
+                    render();
+                    save_bmp("selftest_support.bmp");
+                }
+                /* 再按 F 返航 */
+                air_support_toggle();
+                printf("再按F返航: airSupport=%d 支援机=%s 冷却=%.0fs (应 0/none/8)\n",
+                       g_airSupport, g_supPlane ? "still" : "none", g_supCd);
+                if (g_airSupport || g_supPlane || g_supCd <= 0.0f) ok = 0;
+                if (nearest_player(g_player->x, g_player->y) == NULL) { ok = 0; printf("返航后地面坦克没恢复可被瞄准!\n"); }
+                engine_frame(FIXED_DT);
+            }
+            g_planeSel = 3;
+            g_gameMode = GM_TANK;
+            g_numPlayers = 1;
+            memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+            reset_game();
         }
     }
 
