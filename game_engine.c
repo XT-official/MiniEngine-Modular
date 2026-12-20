@@ -44,15 +44,15 @@
 #define MAX_PARTICLES    2048
 #define MAX_RINGS        32         /* 冲击波 / 水波光环数量上限 */
 #define MAX_FLOATS       48         /* 飘字（伤害数字、击杀加分）上限 */
-#define MAX_WALLS        460         /* 4.4：地图再放大，树和石头也更多 */
+#define MAX_WALLS        700         /* 4.5：地图又放大一圈，树和石头也更多 */
 #define MAX_WRECKS       24
-#define MAX_TUFT         1500
+#define MAX_TUFT         2300
 #define FIXED_DT         (1.0f / 60.0f)
 #define MAX_STEPS_PER_FRAME 5
 #define MAX_PLAYERS      2          /* 双人模式：最多 2 个玩家 */
 #define VEHICLE_COUNT    8          /* 轻、中、重、狙、步战车、BMPT、CM25、防空车 */
 #define PLANE_COUNT      6          /* 6 架二战 40 年代可操控飞机 */
-#define LEVEL_SCALE      1.90f      /* 4.4 地图再放大：2600x1800 → 4940x3420（4.2/4.3 是 1.45 倍） */
+#define LEVEL_SCALE      2.45f      /* 4.5 地图再放大：2600x1800 → 6370x4410（4.4 是 1.90 倍） */
 #define MAX_AIR_ENEMIES  3          /* 空战模式场上最多敌机 */
 #define MAX_SUPPORT_FOES 2          /* 坦克对局里叫支援时最多来 2 架敌机拦截 */
 #define MAX_PATROL_PLANES 2         /* 陆战里固定在天上巡逻的敌方飞机 NPC 数量（很少主动攻击） */
@@ -111,6 +111,10 @@ static unsigned mix_col(unsigned a, unsigned b, float t)
 }
 
 static float lerpf(float a, float b, float t) { return a + (b - a) * t; }
+
+/* 4.5：AI 队友涂装 —— 在原载具配色里掺进一截亮蓝色，一眼就能和敌人区分开 */
+static unsigned ally_body_col(unsigned base) { return mix_col(base, RGB32(80, 150, 235), 0.52f); }
+static unsigned ally_trim_col(unsigned base) { return mix_col(base, RGB32(24, 60, 104), 0.55f); }
 
 static float randf(void) { return (float)rand() / (float)RAND_MAX; }
 static float randf_range(float lo, float hi) { return lo + (hi - lo) * randf(); }
@@ -568,6 +572,9 @@ enum {
 #define MOD_REPAIR_TIME  7.0f      /* 非弹药架模块被打坏后，野地抢修时间（秒） */
 #define MOD_DMG_FACTOR   1.6f      /* 一发炮弹打模块的耐久 = 对车体伤害 × 1.6 */
 #define MAX_ENEMIES      2         /* 场上同时最多 2 辆敌方坦克，打死一辆才补一辆 */
+#define MAX_ALLIES       2         /* 4.5：AI 队友数量（永远跟着玩家打敌人） */
+#define ALLY_RESPAWN_TIME 12.0f    /* AI 队友阵亡后多少秒重新归队 */
+#define ENEMY_RESPAWN_DELAY 3.6f   /* 4.5 慢节奏：打死一辆敌车后要等这么久才补刷下一辆 */
 
 struct Entity {
     int       active;
@@ -620,6 +627,11 @@ struct Entity {
     float     maxSpeed;      /* 导弹油门全开的最高速度 */
     int       mpid;          /* 导弹是谁打的（玩家编号，用来读他的准星） */
     float     odo;           /* 履带里程：驱动履带齿、负重轮转动动画 */
+    /* ---- 4.5：弹种 / 跳弹 / AI 队友 ---- */
+    int       ammo;          /* 炮弹弹种：AMMO_AP / AMMO_HEAT / AMMO_HE（子弹用） */
+    int       shell;         /* 1 = 坦克炮打出的炮弹（走跳弹判定和弹种溅射） */
+    int       rico;          /* 这颗炮弹已经跳弹几次（最多 2 次） */
+    int       ally;          /* 1 = AI 队友（team 也是 0，但由 AI 控制、蓝色涂装） */
 
     /* ---- 模块化损伤 ---- */
     float     modHp[MOD_COUNT];      /* 每个模块的剩余耐久 */
@@ -1353,7 +1365,7 @@ static void build_world(void)
 
     /* 树：小方块做碰撞（树干），画的时候画一大团树冠（地图放大后树也按比例多铺一些） */
     {
-        int nTrees = (int)(g_level->treeCount * 1.80f);
+        int nTrees = (int)(g_level->treeCount * 2.40f);
         for (i = 0; i < nTrees && g_wallCount < MAX_WALLS; i++) {
         float x = rng_f(70.0f, g_level->worldW - 70.0f);
         float y = rng_f(70.0f, g_level->worldH - 70.0f);
@@ -1374,7 +1386,7 @@ static void build_world(void)
 
     /* 石头 */
     {
-        int nRocks = (int)(g_level->rockCount * 1.70f);
+        int nRocks = (int)(g_level->rockCount * 2.30f);
         for (i = 0; i < nRocks && g_wallCount < MAX_WALLS; i++) {
         float x = rng_f(70.0f, g_level->worldW - 70.0f);
         float y = rng_f(70.0f, g_level->worldH - 70.0f);
@@ -1426,30 +1438,31 @@ typedef struct {
     unsigned    trim;
 } TankSpec;
 
+/* 4.5：全部坦克炮威力大幅上调（约 4.4 的 1.7~2.0 倍）、血量更厚、速度更慢、装填更久 —— 节奏全面放慢 */
 static const TankSpec g_specs[VEHICLE_COUNT] = {
-    /* 0 轻型 LIGHT：跑最快、皮最薄、炮小而快，喜欢贴上来绕圈（4.4 全武器伤害上调约 25%） */
-    { "LIGHT",    75.0f, 21.0f, 255.0f, 190.0f, 380.0f, 1.1f, 470.0f,  9.0f,  60,
+    /* 0 轻型 LIGHT：跑最快、皮薄、小炮连射 */
+    { "LIGHT",   100.0f, 21.0f,  52.0f, 170.0f, 360.0f, 1.90f, 520.0f,  16.0f,  70,
       RGB32(128, 200, 96), RGB32(40, 84, 48) },
-    /* 1 中型 MEDIUM：什么都是中等，AI 主力 */
-    { "MEDIUM",  140.0f, 26.0f, 175.0f, 320.0f, 470.0f, 1.9f, 560.0f, 17.0f, 100,
+    /* 1 中型 MEDIUM：AI 主力，一炮 30 */
+    { "MEDIUM",  190.0f, 26.0f,  98.0f, 300.0f, 460.0f, 3.20f, 600.0f,  30.0f, 110,
       RGB32(206, 158, 76), RGB32(110, 74, 28) },
-    /* 2 重型 HEAVY：慢得像推土机，装甲最厚，一炮很疼，直线平推 */
-    { "HEAVY",   260.0f, 34.0f, 100.0f, 250.0f, 440.0f, 3.1f, 500.0f, 33.0f, 170,
+    /* 2 重型 HEAVY：重甲推土机，一炮 60 很疼 */
+    { "HEAVY",   360.0f, 34.0f,  74.0f, 240.0f, 440.0f, 5.20f, 540.0f,  60.0f, 190,
       RGB32(158, 164, 180), RGB32(64, 70, 86) },
-    /* 3 狙击 SNIPER：血最少，射程最远，弹速极快，喜欢远远吊着打 */
-    { "SNIPER",   70.0f, 23.0f, 138.0f, 580.0f, 850.0f, 3.5f, 980.0f, 42.0f, 150,
+    /* 3 狙击 SNIPER：远距离一炮 78 */
+    { "SNIPER",   95.0f, 23.0f,  96.0f, 560.0f, 860.0f, 5.60f, 1050.0f, 78.0f, 170,
       RGB32(214, 96, 168), RGB32(96, 28, 74) },
-    /* 4 步战车 IFV：小口径机炮连发，跑得快，单发伤害低，靠泼子弹吃饭 */
-    { "IFV",      95.0f, 24.0f, 215.0f, 260.0f, 420.0f, 0.35f, 820.0f,  7.0f, 120,
+    /* 4 步战车 IFV：小口径机炮连发 */
+    { "IFV",     130.0f, 24.0f, 148.0f, 250.0f, 420.0f, 0.60f, 820.0f,  12.0f, 130,
       RGB32(196, 112, 70), RGB32(88, 46, 26) },
-    /* 5 BMPT 终结者：坦克支援战车，双联 30mm 机炮 + 4 发反坦克导弹，皮厚、射速快 */
-    { "BMPT",    210.0f, 31.0f, 130.0f, 300.0f, 470.0f, 0.24f, 840.0f, 12.0f, 230,
+    /* 5 BMPT 终结者：皮厚、机炮射速快、单发 22 */
+    { "BMPT",    280.0f, 31.0f,  92.0f, 280.0f, 460.0f, 0.42f, 840.0f,  22.0f, 250,
       RGB32(96, 118, 82), RGB32(42, 54, 38) },
-    /* 6 CM25：M113 底盘的陶式反坦克导弹车。4.4：导弹飞得更慢（215）但能被准星牵着拐弯，威力 68（敌人用） */
-    { "CM25",    110.0f, 25.0f, 155.0f, 560.0f, 800.0f, 3.6f, 215.0f, 68.0f, 200,
+    /* 6 CM25：敌方导弹车，慢速追踪导弹 120 伤害 */
+    { "CM25",    150.0f, 25.0f, 110.0f, 560.0f, 820.0f, 5.60f, 215.0f, 120.0f, 220,
       RGB32(132, 140, 98), RGB32(62, 68, 44) },
-    /* 7 防空车 SPAA：双联高炮，打坦克很刮痧，打飞机伤害翻好几倍 */
-    { "SPAA",     95.0f, 23.0f, 195.0f, 430.0f, 620.0f, 0.30f, 980.0f,  5.5f, 160,
+    /* 7 防空车 SPAA：高射速打飞机，打坦克单发 7.5 */
+    { "SPAA",    125.0f, 23.0f, 135.0f, 420.0f, 640.0f, 0.45f, 980.0f,   7.5f, 170,
       RGB32(112, 128, 136), RGB32(48, 58, 68) },
 };
 
@@ -1483,23 +1496,47 @@ typedef struct {
     float bulletSpeed;
 } PlayerSpec;
 
+/* 4.5：玩家 8 种载具 —— 血量 ×1.6、速度 ×0.7、装填 ×1.5~1.9（节奏慢很多）、单发威力 ×1.8~2.0 */
 static const PlayerSpec g_playerSpecs[VEHICLE_COUNT] = {
-    /* 0 轻型：血少，跑得飞快，速射小炮（4.4 全武器伤害 +25%~30%） */
-    { 110.0f, 255.0f,  13.0f, 0.45f,  760.0f },
-    /* 1 中型：均衡型（默认） */
-    { 200.0f, 190.0f,  26.0f, 0.35f,  900.0f },
-    /* 2 重型：血最厚，慢，单发很疼 */
-    { 340.0f, 110.0f,  50.0f, 0.90f,  720.0f },
-    /* 3 狙击：脆皮，弹速极快，一炮大半条命 */
-    { 120.0f, 150.0f,  72.0f, 1.40f, 1200.0f },
-    /* 4 步战车 IFV：按住开火键机炮连发，单发伤害低，射速极快 */
-    { 150.0f, 230.0f,  10.0f, 0.14f,  860.0f },
-    /* 5 BMPT：血厚，双联机炮连发，单发比 IFV 疼不少 */
-    { 320.0f, 150.0f,  18.0f, 0.16f,  900.0f },
-    /* 6 CM25：陶式导弹——飞得慢（230）但能用准星牵着拐弯，威力 165 一发毁车，装填 2.6 秒 */
-    { 130.0f, 165.0f, 165.0f, 2.60f,  230.0f },
-    /* 7 防空车 SPAA：射速极快的高炮，打坦克刮痧，打飞机很疼 */
-    { 140.0f, 235.0f,   8.0f, 0.10f, 1050.0f },
+    /* 0 轻型：皮薄但机动好，一炮 25 */
+    { 175.0f, 180.0f,  25.0f, 0.85f,  760.0f },
+    /* 1 中型：均衡型（默认），一炮 50 */
+    { 320.0f, 135.0f,  50.0f, 0.70f,  900.0f },
+    /* 2 重型：装甲最厚，装填最久，一炮 95 */
+    { 540.0f,  80.0f,  95.0f, 1.70f,  720.0f },
+    /* 3 狙击：脆皮，超远射程，一炮 130 */
+    { 190.0f, 105.0f, 130.0f, 2.50f, 1200.0f },
+    /* 4 步战车 IFV：机炮连发，单发 17 */
+    { 240.0f, 160.0f,  17.0f, 0.28f,  860.0f },
+    /* 5 BMPT：血厚，双联机炮，单发 32 */
+    { 500.0f, 105.0f,  32.0f, 0.30f,  900.0f },
+    /* 6 CM25：陶式导弹——飞得慢（230）但能用准星牵着拐弯，威力 300 一发毁车，装填 4.2 秒 */
+    { 210.0f, 115.0f, 300.0f, 4.20f,  230.0f },
+    /* 7 防空车 SPAA：高射速，打飞机很疼，打坦克单发 14 */
+    { 220.0f, 165.0f,  14.0f, 0.20f, 1050.0f },
+};
+
+/* ---- 4.5：三种弹种（玩家按 X / 双人 P2 按 . 循环切换） ---- */
+enum { AMMO_AP = 0, AMMO_HEAT, AMMO_HE, AMMO_COUNT };
+typedef struct {
+    const char *name;      /* 弹种名（HUD 显示） */
+    const char *desc;      /* 特点说明 */
+    float dmgMul;          /* 伤害倍率 */
+    float spdMul;          /* 炮弹初速倍率 */
+    float radiusMul;       /* 炮弹粗细倍率（视觉 + 命中体积） */
+    float ricoCos;         /* 跳弹阈值：入射角余弦 < 这个值就跳弹（越小越不容易跳） */
+    float splashR;         /* 命中溅射半径（0 = 没有溅射） */
+    float splashMul;       /* 溅射伤害 = 主伤害 × 这个倍率 */
+    unsigned color;        /* 炮弹颜色 */
+} AmmoSpec;
+
+static const AmmoSpec g_ammo[AMMO_COUNT] = {
+    /* AP 穿甲弹：伤害 1.0×、初速最快 1.15×、最容易被弹开（倾角超过约 65° 就跳） */
+    { "AP",   "fast, bounces easily", 1.00f, 1.15f, 0.90f, 0.42f,   0.0f, 0.00f, RGB32(235, 240, 255) },
+    /* HEAT 破甲弹：伤害 1.30×、弹速 0.85×、几乎不跳弹、带小范围溅射 */
+    { "HEAT", "hard-hitting, rarely bounces", 1.30f, 0.85f, 1.15f, 0.12f,  60.0f, 0.35f, RGB32(255, 150, 90) },
+    /* HE 高爆弹：直击伤害 0.72×，但爆炸溅射半径大（115），完全不会跳弹 */
+    { "HE",   "big splash, never bounces", 0.72f, 0.75f, 1.45f, 0.00f, 115.0f, 0.55f, RGB32(255, 214, 96) },
 };
 
 #define PLAYER_SPEC     1       /* 单人默认：中型 */
@@ -1575,6 +1612,12 @@ static int     g_pMaxHp[MAX_PLAYERS];        /* 每个玩家的最大血量 */
 static char    g_pNotice[MAX_PLAYERS][48];   /* 每个玩家最近一条模块提示 */
 static float   g_pNoticeT[MAX_PLAYERS];
 static unsigned g_pNoticeCol[MAX_PLAYERS];
+/* ---- 4.5：弹种 / AI 队友 / 慢节奏刷新 ---- */
+static int     g_pAmmo[MAX_PLAYERS];         /* 每个玩家当前弹种：AMMO_AP / HEAT / HE */
+static Entity *g_allies[MAX_ALLIES];         /* AI 队友指针（死了对应 active=0） */
+static int     g_allyEnabled = 1;            /* 1 = 坦克对局自动带 2 个 AI 队友（自检旧用例里临时关掉） */
+static float   g_allyDeadT[MAX_ALLIES];      /* 每个队友格子各自的阵亡重生倒计时（互不影响） */
+static float   g_enemySpawnT;                /* 慢节奏：敌车被击毁后隔几秒才补刷下一辆 */
 static int     g_state;          /* 0=游戏中 1=结束 */
 static float   g_aim;
 static float   g_flash;
@@ -1588,6 +1631,7 @@ static int     g_spawnSeq;
 static void reset_game(void);
 static void upd_bullet(Entity *e, float dt);
 static void upd_tank(Entity *e, float dt);
+static void upd_ally(Entity *e, float dt);
 static void player_switch_vehicle(int spec);
 static void render_menu(void);
 static void upd_plane_player(Entity *e, float dt);
@@ -2088,10 +2132,22 @@ static void upd_player(Entity *e, float dt)
                     b->maxSpeed = ps->bulletSpeed * 1.45f;    /* 越飞越快：230 → 最高约 335 */
                     b->mpid = pid;
                 } else if (e->spec == SPAA_SPEC) {
-                    /* 防空车高炮：对空伤害 ×3.5，打坦克只有 6 */
+                    /* 防空车高炮：对空伤害 ×3.5，打坦克很刮痧 */
                     b->dmgAir = ps->damage * 3.5f;
                     b->r = 4.0f;
                     b->color = RGB32(255, 170, 90);
+                } else {
+                    /* 4.5 弹种：坦克炮按当前弹种改伤害 / 初速 / 粗细 / 颜色，并带 shell 标记走跳弹判定 */
+                    int am = (g_pAmmo[pid] >= 0 && g_pAmmo[pid] < AMMO_COUNT) ? g_pAmmo[pid] : AMMO_AP;
+                    const AmmoSpec *as = &g_ammo[am];
+                    b->shell = 1;
+                    b->ammo = am;
+                    b->damage = ps->damage * as->dmgMul;
+                    b->vx *= as->spdMul;
+                    b->vy *= as->spdMul;
+                    b->r = 4.5f * as->radiusMul;
+                    b->life = (as->spdMul < 1.0f) ? 2.0f : 1.6f;
+                    b->color = as->color;
                 }
                 b->update = upd_bullet;
             }
@@ -2190,8 +2246,24 @@ static void destroy_tank_scored(Entity *t, int detonated)
     const TankSpec *sp;
     if (!t->active) return;
     sp = &g_specs[t->spec];
+    /* 4.5：AI 队友被打爆不加分、不算击杀，只爆炸留残骸（等 ALLY_RESPAWN_TIME 后重新归队） */
+    if (t->ally || t->team == 0) {
+        int i;
+        float_text_spawn(t->x, t->y - 30.0f, RGB32(255, 130, 110), 0, "ALLY DOWN!");
+        explode(t->x, t->y, ally_body_col(sp->body), detonated ? 46 : 32,
+                detonated ? 520.0f : 420.0f, detonated ? 12.0f : 7.0f);
+        g_flash = detonated ? 0.26f : 0.15f;
+        add_wreck(t);
+        for (i = 0; i < MAX_ALLIES; i++) {
+            if (g_allies[i] == t) g_allyDeadT[i] = ALLY_RESPAWN_TIME;
+        }
+        kill(t);
+        return;
+    }
     g_score += sp->score;
     g_kills++;
+    /* 4.5 慢节奏：从击毁这一辆开始计时，到点才补刷下一辆 */
+    g_enemySpawnT = ENEMY_RESPAWN_DELAY;
     /* 击杀飘字：金色大号 "+分数" 往上飘 */
     float_text_spawn(t->x, t->y - 30.0f, RGB32(255, 232, 130), 1, "+%d", sp->score);
     explode(t->x, t->y, sp->body, detonated ? 50 : 34,
@@ -2216,6 +2288,72 @@ static void damage_tank(Entity *t, float dmg, float hx, float hy)
     module_on_hit(t, dmg, hx, hy);
     if (!t->active) return;                 /* 弹药架殉爆可能已经把它带走了 */
     if (t->hp <= 0) destroy_tank_scored(t, 0);
+}
+
+/* ---- 4.5 跳弹判定 ----
+ * 坦克炮打出的炮弹（shell=1）以大倾角（掠射）砸在装甲上会被弹开：不掉血、冒火花、飘 "RICOCHET!"
+ * 哪块装甲挨打：看炮弹落在车体的正面/后面（沿车体朝向）还是侧面（垂直车体朝向）来定法线。
+ * 入射角 = 炮弹方向与装甲法线的夹角，余弦越小越斜：AP 最容易被弹开（阈值 0.42），
+ * HEAT 几乎不跳（0.12），HE 完全不会跳（0）。每颗炮弹最多跳 2 次，每次反弹速度 ×0.72。
+ * 返回 1 = 跳弹了（子弹已反弹并挪到车外，调用方直接 return 不要杀子弹）。
+ */
+static int try_ricochet(Entity *e, Entity *t)
+{
+    const AmmoSpec *am;
+    float sp, bx, by, ca, sa, dx, dy, lx, ly, nx, ny, dot, cosInc;
+    if (!e->shell || e->missile || e->heavy || e->rocket) return 0;
+    if (e->rico >= 2) return 0;
+    if (e->ammo < 0 || e->ammo >= AMMO_COUNT) return 0;
+    am = &g_ammo[e->ammo];
+    if (am->ricoCos <= 0.0f) return 0;
+    sp = lenf(e->vx, e->vy);
+    if (sp < 1.0f) return 0;
+    bx = e->vx / sp; by = e->vy / sp;
+    ca = cosf(t->heading); sa = sinf(t->heading);
+    dx = e->x - t->x; dy = e->y - t->y;
+    lx = dx * ca + dy * sa;             /* 炮弹在车体坐标系里的前后位置 */
+    ly = -dx * sa + dy * ca;            /* 左右位置 */
+    if (fabsf(lx) >= fabsf(ly)) { nx = ca; ny = sa; }   /* 打的是正面 / 屁股装甲 */
+    else                        { nx = -sa; ny = ca; }  /* 打的是侧面装甲 */
+    dot = bx * nx + by * ny;
+    cosInc = fabsf(dot);
+    if (cosInc >= am->ricoCos) return 0;
+
+    /* 反射：v' = v - 2(v·n)n，速度衰减到 72% */
+    e->vx = (e->vx - 2.0f * dot * nx) * 0.72f;
+    e->vy = (e->vy - 2.0f * dot * ny) * 0.72f;
+    e->rico++;
+    if (e->life > 1.2f) e->life = 1.2f;
+    /* 挪到装甲外面，免得下一帧又判定撞上同一辆车 */
+    {
+        float ns = lenf(e->vx, e->vy);
+        if (ns > 0.01f) {
+            e->x += e->vx / ns * (e->r + t->r + 6.0f);
+            e->y += e->vy / ns * (e->r + t->r + 6.0f);
+        } else {
+            e->x += bx * (e->r + t->r + 6.0f);
+            e->y += by * (e->r + t->r + 6.0f);
+        }
+    }
+    burst(e->x, e->y, 10, RGB32(255, 238, 180), 320.0f);
+    ring_spawn(e->x, e->y, 3.0f, 28.0f, 0.22f, RGB32(255, 230, 160), 2.2f);
+    impact_fx(e->x, e->y, RGB32(255, 226, 150), 1);
+    float_text_spawn(t->x, t->y - 40.0f, RGB32(255, 226, 150), 0, "RICOCHET!");
+    if (g_shake < 1.4f) g_shake = 1.4f;
+    return 1;
+}
+
+/* 4.5 弹种命中爆炸：HE / HEAT 炮弹打中东西时炸开，带范围溅射（队内不会误伤，只伤敌方） */
+static void shell_splash(Entity *e, int team)
+{
+    const AmmoSpec *am;
+    if (!e->shell || e->missile || e->ammo < 0 || e->ammo >= AMMO_COUNT) return;
+    am = &g_ammo[e->ammo];
+    if (am->splashR <= 0.0f) return;
+    explode(e->x, e->y, am->color, e->ammo == AMMO_HE ? 22 : 16, am->splashR * 3.6f, e->ammo == AMMO_HE ? 5.0f : 3.5f);
+    ring_spawn(e->x, e->y, 5.0f, am->splashR * 1.05f, 0.40f, am->color, 3.0f);
+    if (g_shake < (e->ammo == AMMO_HE ? 4.5f : 3.5f)) g_shake = (e->ammo == AMMO_HE ? 4.5f : 3.5f);
+    splash_damage(e->x, e->y, am->splashR, e->damage * am->splashMul, team);
 }
 
 static void upd_bullet(Entity *e, float dt)
@@ -2312,6 +2450,7 @@ static void upd_bullet(Entity *e, float dt)
                 burst(e->x, e->y, 5, e->color, 150.0f);
                 impact_fx(e->x, e->y, RGB32(255, 220, 150), 0);
             }
+            shell_splash(e, e->team);       /* 4.5：HE / HEAT 打在墙、树上也会炸开 */
             kill(e);
             return;
         }
@@ -2321,7 +2460,8 @@ static void upd_bullet(Entity *e, float dt)
         int hit = 0;
         for (i = 0; i < MAX_ENTITIES; i++) {
             Entity *t = &g_ent[i];
-            if (!t->active || t->type != T_TANK) continue;
+            /* 4.5：玩家方子弹只打敌方坦克（team==1）；友军 AI 队友（team==0, ally=1）不会误伤 */
+            if (!t->active || t->type != T_TANK || t->team != 1) continue;
             if (e->missile) {
                 /* CM25 导弹直接命中：大爆炸 + 溅射（对附近敌车也炸），随后全额伤害 165 */
                 if (lenf(e->x - t->x, e->y - t->y) > e->r + t->r + 6.0f) continue;
@@ -2346,8 +2486,10 @@ static void upd_bullet(Entity *e, float dt)
                 break;
             }
             if (!circles_hit(e, t)) continue;
+            if (try_ricochet(e, t)) { hit = 1; break; }     /* 4.5：角度太斜被弹开，不扣血、子弹继续飞 */
             if (e->heavy) { explode(e->x, e->y, RGB32(255, 170, 80), 20, 380.0f, 5.0f); }
-            else { burst(t->x, t->y, 10, COLOR_BULLET, 250.0f); impact_fx(e->x, e->y, RGB32(255, 190, 100), 0); }
+            else { burst(t->x, t->y, 10, e->color, 250.0f); impact_fx(e->x, e->y, RGB32(255, 190, 100), 0); }
+            shell_splash(e, 0);                            /* 4.5：HE / HEAT 命中炸开溅射 */
             kill(e);
             damage_tank(t, e->damage * (e->vsGround > 0.0f ? e->vsGround : 1.0f), e->x, e->y);
             hit = 1;
@@ -2391,12 +2533,32 @@ static void upd_bullet(Entity *e, float dt)
                 return;
             }
             if (circles_hit(e, p)) {
+                if (try_ricochet(e, p)) return;         /* 4.5：玩家车体倾角太大也能弹开敌方炮弹 */
                 if (e->heavy) { explode(e->x, e->y, RGB32(255, 170, 80), 20, 380.0f, 5.0f); }
                 else { burst(p->x, p->y, 11, RGB32(255, 140, 120), 270.0f); impact_fx(e->x, e->y, RGB32(255, 140, 100), 0); }
                 kill(e);
                 damage_player(p, e->damage, e->x, e->y);
                 return;
             }
+        }
+        /* 4.5：敌方炮弹打 AI 队友（队里只有玩家的队友才会被敌方打） */
+        for (i = 0; i < MAX_ENTITIES; i++) {
+            Entity *t = &g_ent[i];
+            if (!t->active || t->type != T_TANK || t->team != 0 || !t->ally) continue;
+            if (e->missile) continue;                    /* 导弹只追玩家，队友只会被溅射波及 */
+            if (!circles_hit(e, t)) continue;
+            if (try_ricochet(e, t)) return;
+            if (e->rocket) {
+                explode(e->x, e->y, RGB32(255, 170, 80), 20, 380.0f, 4.0f);
+                kill(e);
+                splash_damage(e->x, e->y, 84.0f, e->damage, 1);
+                return;
+            }
+            if (e->heavy) { explode(e->x, e->y, RGB32(255, 170, 80), 20, 380.0f, 5.0f); }
+            else { burst(t->x, t->y, 10, RGB32(255, 140, 110), 260.0f); impact_fx(e->x, e->y, RGB32(255, 150, 110), 0); }
+            kill(e);
+            damage_tank(t, e->damage, e->x, e->y);
+            return;
         }
         /* 敌方子弹（敌机 / 高射炮）打玩家方飞机 */
         for (i = 0; i < MAX_ENTITIES; i++) {
@@ -2607,8 +2769,12 @@ static void upd_tank(Entity *e, float dt)
                     b->missile = 1; b->turnRate = MSL_TURN_ENEMY;
                     b->thrust = MSL_THRUST_ENEMY; b->maxSpeed = sp->bulletSpeed * 1.40f;
                     b->vsGround = 1.0f;
+                } else {
+                    /* 4.5：敌车普通炮统一打 AP 弹（也会被跳弹，但炮弹本身不会跳） */
+                    b->shell = 1;
+                    b->ammo = AMMO_AP;
                 }
-                if (e->spec == SPAA_SPEC) { b->dmgAir = sp->damage * 3.0f; b->r = 4.0f; b->color = RGB32(255, 160, 90); }
+                if (e->spec == SPAA_SPEC) { b->shell = 0; b->ammo = AMMO_AP; b->dmgAir = sp->damage * 3.0f; b->r = 4.0f; b->color = RGB32(255, 160, 90); }
                 b->update = upd_bullet;
             }
             e->cooldown = sp->fireCd * randf_range(0.85f, 1.15f);
@@ -2620,6 +2786,166 @@ static void upd_tank(Entity *e, float dt)
                       e->y + sinf(e->aim) * (e->r + 18.0f),
                       e->aim, g_shape[e->spec].barW * 0.16f);
             if (g_shake < 1.2f) g_shake = 1.2f;
+        }
+    }
+}
+
+/* 4.5：AI 队友找最近的敌方坦克（team==1）当目标 */
+static Entity *nearest_enemy_tank(float x, float y, float maxDist)
+{
+    int i;
+    Entity *best = NULL;
+    float bd = maxDist;
+    for (i = 0; i < MAX_ENTITIES; i++) {
+        Entity *e = &g_ent[i];
+        float d;
+        if (!e->active || e->type != T_TANK || e->team != 1) continue;
+        d = lenf(e->x - x, e->y - y);
+        if (d < bd) { bd = d; best = e; }
+    }
+    return best;
+}
+
+/* 4.5：AI 队友 —— 比敌人更“稳”：慢慢挪到交火距离、提前量瞄好再开炮，伤害 ×0.62、装填稍慢 */
+static void upd_ally(Entity *e, float dt)
+{
+    const TankSpec *sp;
+    Entity *tgt;
+    float dx, dy, dist, ax = 0.0f, ay = 0.0f, k, spd;
+    float oldX, oldY, aimX, aimY, want;
+
+    if (!e->active) return;
+    sp = &g_specs[e->spec];
+
+    if (e->hurt > 0.0f) e->hurt -= dt;
+    if (e->cooldown > 0.0f) e->cooldown -= dt;
+    if (e->muzzle > 0.0f) e->muzzle -= dt;
+    modules_update(e, dt);
+
+    tgt = nearest_enemy_tank(e->x, e->y, 1800.0f);
+    if (!tgt || g_state != 0) {
+        e->vx *= 0.9f;
+        e->vy *= 0.9f;
+        e->x += e->vx * dt;
+        e->y += e->vy * dt;
+        resolve_walls(e);
+        return;
+    }
+
+    dx = tgt->x - e->x;
+    dy = tgt->y - e->y;
+    dist = lenf(dx, dy);
+    if (dist < 0.01f) { dx = 1.0f; dy = 0.0f; dist = 1.0f; }
+
+    /* 走位：离太远就靠近，离太近就后撤，距离合适就绕着打（比敌车转向慢，开起来更有分量） */
+    if (dist > sp->keepDist + 70.0f)      { ax =  dx / dist; ay =  dy / dist; }
+    else if (dist < sp->keepDist - 70.0f) { ax = -dx / dist; ay = -dy / dist; }
+    else { ax = -dy / dist * e->strafe * 0.8f; ay = dx / dist * e->strafe * 0.8f; }
+
+    if (e->blockT > 0.0f) {
+        float rx = -ay * e->strafe, ry = ax * e->strafe;
+        float l2;
+        ax = ax * 0.25f + rx * 0.95f;
+        ay = ay * 0.25f + ry * 0.95f;
+        l2 = lenf(ax, ay);
+        if (l2 > 0.001f) { ax /= l2; ay /= l2; }
+    }
+
+    k = clampf(dt * 3.8f, 0.0f, 1.0f);
+    {
+        float spdMax = sp->speed * tank_speed_mul(e) * 0.95f;
+        e->vx = lerpf(e->vx, ax * spdMax, k);
+        e->vy = lerpf(e->vy, ay * spdMax, k);
+    }
+
+    oldX = e->x; oldY = e->y;
+    e->x += e->vx * dt;
+    e->y += e->vy * dt;
+    e->odo += lenf(e->vx, e->vy) * dt;
+    resolve_walls(e);
+    if (e->x - e->r < 0.0f)            { e->x = e->r;                  e->vx = -e->vx * 0.4f; }
+    if (e->x + e->r > g_level->worldW) { e->x = g_level->worldW - e->r; e->vx = -e->vx * 0.4f; }
+    if (e->y - e->r < 0.0f)            { e->y = e->r;                  e->vy = -e->vy * 0.4f; }
+    if (e->y + e->r > g_level->worldH) { e->y = g_level->worldH - e->r; e->vy = -e->vy * 0.4f; }
+
+    {
+        float wantSpd = sp->speed * tank_speed_mul(e) * 0.95f;
+        float moved = lenf(e->x - oldX, e->y - oldY) / (dt > 0.0001f ? dt : 0.0001f);
+        if (wantSpd > 1.0f && moved < wantSpd * 0.45f) e->blockT = 0.55f;
+        else if (e->blockT > 0.0f) e->blockT -= dt;
+    }
+
+    spd = lenf(e->vx, e->vy);
+    if (spd > 18.0f)
+        e->heading = angle_lerp(e->heading, atan2f(e->vy, e->vx), clampf(dt * 3.0f, 0.0f, 1.0f));
+
+    /* 提前量瞄准：炮弹飞过去要时间，队友会往敌人行进方向提前带一点 */
+    {
+        float tt = clampf(dist / maxf(sp->bulletSpeed, 1.0f), 0.0f, 2.2f) * 0.75f;
+        aimX = tgt->x + tgt->vx * tt;
+        aimY = tgt->y + tgt->vy * tt;
+    }
+    want = atan2f(aimY - e->y, aimX - e->x);
+    e->aim = angle_lerp(e->aim, want, clampf(dt * (mod_ok(e, MOD_TURRET) ? 3.4f : 0.7f), 0.0f, 1.0f));
+
+    /* 扬尘 */
+    if (spd > 55.0f) {
+        e->dustAcc += dt * 7.0f;
+        while (e->dustAcc > 1.0f) {
+            float back = e->heading + PI_F + randf_range(-0.5f, 0.5f);
+            e->dustAcc -= 1.0f;
+            par_spawn_g(e->x + cosf(back) * e->r, e->y + sinf(back) * e->r,
+                        cosf(back) * 22.0f, sinf(back) * 22.0f,
+                        randf_range(0.3f, 0.7f), randf_range(2.0f, 4.0f),
+                        RGB32(92, 84, 68), -20.0f);
+        }
+    } else {
+        e->dustAcc = 0.0f;
+    }
+
+    /* 残血冒烟 */
+    if (e->hp * 2 < e->maxHp) {
+        e->smokeAcc += dt * 12.0f;
+        while (e->smokeAcc > 1.0f) {
+            e->smokeAcc -= 1.0f;
+            par_spawn_g(e->x + randf_range(-6.0f, 6.0f), e->y + randf_range(-6.0f, 6.0f),
+                        randf_range(-14.0f, 14.0f), randf_range(-40.0f, -14.0f),
+                        randf_range(0.5f, 1.2f), randf_range(3.0f, 6.0f),
+                        RGB32(58, 56, 56), -30.0f);
+        }
+    }
+
+    /* 开火：火炮完好、在射程内、看得见、炮口对准（容差比敌人松一点） */
+    if (e->cooldown <= 0.0f && mod_ok(e, MOD_GUN) && dist < sp->range * 0.95f &&
+        los_clear(e->x, e->y, tgt->x, tgt->y)) {
+        float diff = e->aim - want;
+        while (diff >  PI_F) diff -= 2.0f * PI_F;
+        while (diff < -PI_F) diff += 2.0f * PI_F;
+        if (fabsf(diff) < 0.15f) {
+            Entity *b = spawn(T_BULLET);
+            if (b) {
+                float ca = cosf(e->aim), sa = sinf(e->aim);
+                b->x = e->x + ca * (e->r + 16.0f);
+                b->y = e->y + sa * (e->r + 16.0f);
+                b->vx = ca * sp->bulletSpeed * 0.95f;
+                b->vy = sa * sp->bulletSpeed * 0.95f;
+                b->r = 4.2f;
+                b->life = 2.2f;
+                b->team = 0;
+                b->damage = sp->damage * 0.62f;
+                b->shell = 1;
+                b->ammo = AMMO_AP;
+                b->color = RGB32(150, 220, 255);
+                b->update = upd_bullet;
+            }
+            e->cooldown = sp->fireCd * 1.15f;
+            e->muzzle = 0.07f;
+            e->vx -= cosf(e->aim) * sp->damage * 0.25f;
+            e->vy -= sinf(e->aim) * sp->damage * 0.25f;
+            muzzle_fx(e->x + cosf(e->aim) * (e->r + 18.0f),
+                      e->y + sinf(e->aim) * (e->r + 18.0f),
+                      e->aim, g_shape[e->spec].barW * 0.16f);
+            if (g_shake < 0.8f) g_shake = 0.8f;
         }
     }
 }
@@ -2654,6 +2980,63 @@ static void spawn_enemy(void)
     modules_init(t, sp->hp);
 }
 
+/* ---------- 9.5b 4.5：AI 队友 ---------- */
+
+static const int g_allySpecs[MAX_ALLIES] = { 1, 4 };   /* 1 号队友开中型，2 号队友开步战车 */
+
+static Entity *spawn_ally(int idx)
+{
+    int spec, k, tries, okSpot = 0;
+    const TankSpec *sp;
+    Entity *t;
+    float bx, by, x = 0.0f, y = 0.0f;
+
+    if (idx < 0 || idx >= MAX_ALLIES) return NULL;
+    spec = g_allySpecs[idx];
+    sp = &g_specs[spec];
+    t = spawn(T_TANK);
+    if (!t) return NULL;
+
+    /* 在最近的活着的玩家旁边找块空地出生（不在墙里、不挤着别的车） */
+    bx = g_level->spawnX; by = g_level->spawnY;
+    for (k = 0; k < g_numPlayers; k++)
+        if (g_players[k] && g_players[k]->active) { bx = g_players[k]->x; by = g_players[k]->y; break; }
+    for (tries = 0; tries < 80 && !okSpot; tries++) {
+        float ang = randf() * 2.0f * PI_F;
+        float rad = 78.0f + 30.0f * (float)idx + randf() * 70.0f;
+        float tx = bx + cosf(ang) * rad, ty = by + sinf(ang) * rad;
+        int bad = 0, j;
+        if (tx < sp->radius + 30.0f || ty < sp->radius + 30.0f ||
+            tx > g_level->worldW - sp->radius - 30.0f || ty > g_level->worldH - sp->radius - 30.0f) continue;
+        if (point_in_wall(tx, ty)) continue;
+        for (j = 0; j < MAX_ENTITIES; j++) {
+            Entity *o = &g_ent[j];
+            if (!o->active || o == t || (o->type != T_TANK && o->type != T_PLAYER)) continue;
+            if (lenf(o->x - tx, o->y - ty) < o->r + sp->radius + 26.0f) { bad = 1; break; }
+        }
+        if (!bad) { x = tx; y = ty; okSpot = 1; }
+    }
+    if (!okSpot) { x = bx - 60.0f - 44.0f * (float)idx; y = by + 62.0f; }
+
+    t->x = x; t->y = y;
+    t->r = sp->radius;
+    t->hp = (int)sp->hp;
+    t->maxHp = (int)sp->hp;
+    t->spec = spec;
+    t->team = 0;                 /* 和玩家一队 */
+    t->ally = 1;
+    t->pid = -1;
+    t->strafe = (idx & 1) ? 1.0f : -1.0f;
+    t->heading = (randf() < 0.5f) ? 0.0f : PI_F;
+    t->aim = t->heading;
+    t->color = ally_body_col(sp->body);
+    t->update = upd_ally;
+    modules_init(t, sp->hp);
+    resolve_walls(t);
+    g_allies[idx] = t;
+    return t;
+}
+
 /* ---------- 9.6 重置 ---------- */
 
 static void reset_game(void)
@@ -2681,6 +3064,9 @@ static void reset_game(void)
     g_shakeX = g_shakeY = 0.0f;
     g_enemyMax = MAX_ENEMIES;        /* 场上最多 2 辆，打死一辆才补一辆 */
     g_spawnSeq = 0;
+    g_enemySpawnT = 0.0f;
+    memset(g_allyDeadT, 0, sizeof(g_allyDeadT));
+    memset(g_allies, 0, sizeof(g_allies));
     g_time = 0.0f;
     g_menu = 0;
     g_airPlayer = NULL;
@@ -2699,6 +3085,7 @@ static void reset_game(void)
         g_pNotice[i][0] = '\0';
         g_pNoticeT[i] = 0.0f;
         g_pNoticeCol[i] = COLOR_TEXT;
+        g_pAmmo[i] = AMMO_AP;        /* 每局开局默认穿甲弹 AP */
     }
     g_player = NULL;
 
@@ -2761,6 +3148,11 @@ static void reset_game(void)
 
     total = g_enemyMax;
     for (i = 0; i < total; i++) spawn_enemy();
+
+    /* 4.5：开局带 MAX_ALLIES 个 AI 队友（蓝色涂装，跟着一起打敌人） */
+    if (g_allyEnabled) {
+        for (i = 0; i < MAX_ALLIES; i++) spawn_ally(i);
+    }
 
     /* 陆战固定 2 架敌方巡逻机在天上绕圈（很少下来攻击；玩家叫支援机时会来拦截） */
     for (i = 0; i < MAX_PATROL_PLANES; i++) spawn_patrol_plane(i);
@@ -3345,14 +3737,18 @@ static void splash_damage_x(float x, float y, float radius, float dmg, int team,
         if (d > radius + t->r) continue;
         k = 1.0f - 0.6f * clampf((d - t->r * 0.5f) / radius, 0.0f, 1.0f);
         if (team == 0) {
-            if (t->type == T_TANK) {
+            if (t->type == T_TANK && t->team == 1) {
                 impact_fx(t->x, t->y, RGB32(255, 200, 120), 1);
                 damage_tank(t, dmg * k, x, y);
             } else if (t->type == T_PLANE && t->team == 1) {
                 damage_plane(t, dmg * k * 0.55f);
             }
         } else {
-            if (t->type == T_PLAYER) {
+            if (t->type == T_TANK && t->team == 0 && t->ally) {
+                /* 4.5：敌方爆炸也会波及 AI 队友 */
+                impact_fx(t->x, t->y, RGB32(255, 180, 120), 1);
+                damage_tank(t, dmg * k, x, y);
+            } else if (t->type == T_PLAYER) {
                 if (moduleHit) {
                     damage_player(t, dmg * k, x, y);
                 } else if (g_state == 0 && t->active) {
@@ -3604,14 +4000,32 @@ static void update_all(float dt)
             for (j = aa; j < 2; j++) spawn_spaa();
         }
     } else if (g_state == 0) {
-        int alive = 0, patrol = 0;
+        int alive = 0, patrol = 0, j;
         for (i = 0; i < MAX_ENTITIES; i++) {
             Entity *e = &g_ent[i];
             if (!e->active) continue;
-            if (e->type == T_TANK) alive++;
+            if (e->type == T_TANK && e->team == 1 && !e->ally) alive++;   /* 4.5：只数敌方，AI 队友不算 */
             if (e->type == T_PLANE && e->team == 1) patrol++;
         }
-        if (alive < g_enemyMax) spawn_enemy();
+        /* 4.5 慢节奏：打死一辆敌车后，要等 ENEMY_RESPAWN_DELAY 秒才补刷下一辆（倒计时在击毁时开始） */
+        if (g_enemySpawnT > 0.0f) g_enemySpawnT -= dt;
+        if (alive < g_enemyMax && g_enemySpawnT <= 0.0f) {
+            spawn_enemy();
+            g_enemySpawnT = ENEMY_RESPAWN_DELAY;
+        }
+        /* 4.5 AI 队友：每个队友格子的阵亡倒计时独立计算，到点后各自重新归队 */
+        for (j = 0; j < MAX_ALLIES; j++) {
+            if (g_allyDeadT[j] > 0.0f) g_allyDeadT[j] -= dt;
+            if (g_allyDeadT[j] < 0.0f) g_allyDeadT[j] = 0.0f;
+        }
+        if (g_allyEnabled) {
+            for (j = 0; j < MAX_ALLIES; j++) {
+                Entity *a = g_allies[j];
+                if (!a || !a->active) {
+                    if (g_allyDeadT[j] <= 0.0f) spawn_ally(j);
+                }
+            }
+        }
         /* 陆战固定 2 架敌方巡逻机：被打下来后隔一会儿补回 2 架（不会超过 2 架） */
         if (g_patrolRespawnT > 0.0f) g_patrolRespawnT -= dt;
         if (patrol < MAX_PATROL_PLANES && g_patrolRespawnT <= 0.0f) {
@@ -4998,8 +5412,11 @@ static void draw_hud(void)
             draw_text(x0 + 126, 19, buf, alive ? COLOR_TEXT : COLOR_DIM, 0);
 
             if (alive && pl) {
+                int am = (g_pAmmo[k] >= 0 && g_pAmmo[k] < AMMO_COUNT) ? g_pAmmo[k] : AMMO_AP;
                 sprintf(buf, "%s", g_specs[pl->spec].name);
                 draw_text(x0 + 226, 19, buf, pcol, 0);
+                sprintf(buf, "AMMO:%s", g_ammo[am].name);
+                draw_text(x0 + 300, 19, buf, g_ammo[am].color, 0);
             } else {
                 draw_text(x0 + 226, 19, "DOWN", RGB32(255, 110, 90), 0);
             }
@@ -5021,13 +5438,32 @@ static void draw_hud(void)
         sprintf(buf, "MAP %d/%d  %s", g_levelIdx + 1, LEVEL_COUNT, g_level->name);
         draw_text(20, 42, buf, COLOR_ACCENT, 0);
 
+        /* 4.5：AI 队友状态（双人局也照样带 2 个队友） */
+        {
+            char ab[120];
+            int used = 0;
+            ab[0] = '\0';
+            for (i = 0; i < MAX_ALLIES; i++) {
+                Entity *a = g_allies[i];
+                if (a && a->active)
+                    used += snprintf(ab + used, sizeof(ab) - (size_t)used, "ALLY%d %s %d/%d   ",
+                                     i + 1, g_specs[a->spec].name, a->hp, a->maxHp);
+                else if (a || g_allyDeadT[i] > 0.0f)
+                    used += snprintf(ab + used, sizeof(ab) - (size_t)used, "ALLY%d DOWN %.0fs   ",
+                                     i + 1, g_allyDeadT[i] > 0.0f ? g_allyDeadT[i] : 0.0f);
+                else
+                    used += snprintf(ab + used, sizeof(ab) - (size_t)used, "ALLY%d --   ", i + 1);
+            }
+            draw_text(20, 146, ab, RGB32(130, 200, 255), 0);
+        }
+
         draw_text(WIN_W - 300, 42, "P1 WASD+MOUSE  |  P2 ARROWS+ENTER", COLOR_DIM, 0);
 
         if (g_debug) {
             int tanks = 0, bul = 0, par = 0;
             for (i = 0; i < MAX_ENTITIES; i++) {
                 if (!g_ent[i].active) continue;
-                if (g_ent[i].type == T_TANK) tanks++;
+                if (g_ent[i].type == T_TANK && g_ent[i].team == 1) tanks++;
                 else if (g_ent[i].type == T_BULLET) bul++;
             }
             for (i = 0; i < MAX_PARTICLES; i++) if (g_par[i].active) par++;
@@ -5035,7 +5471,7 @@ static void draw_hud(void)
                     g_fps, tanks, g_enemyMax, bul, par, g_wallCount, g_tuftCount, g_camX, g_camY);
             draw_text(20, WIN_H - 30, buf, COLOR_ACCENT, -1);
         } else {
-            sprintf(buf, "FPS %.1f   [TAB] map   [R] reset   [1-8] P1 vehicle   [F] P1 air support   [M] menu   [F1] debug   [ESC] quit", g_fps);
+            sprintf(buf, "FPS %.1f   [TAB] map   [R] reset   [1-8] P1 vehicle   [X]/[.] ammo   [F] P1 air support   [M] menu   [F1] debug   [ESC] quit", g_fps);
             draw_text(20, WIN_H - 30, buf, COLOR_DIM, 0);
         }
 
@@ -5127,6 +5563,30 @@ static void draw_hud(void)
         }
     }
 
+    /* 4.5：弹种 + AI 队友状态面板（放在空中支援面板下面） */
+    {
+        int ax0 = 20, ay0 = 232;
+        int am = (g_pAmmo[0] >= 0 && g_pAmmo[0] < AMMO_COUNT) ? g_pAmmo[0] : AMMO_AP;
+        fill_rect_blend(ax0 - 6, ay0 - 22, 404, 76, RGB32(10, 14, 20), 0.45f);
+        sprintf(buf, "AMMO [X]: %s (%d/%d)  %s", g_ammo[am].name, am + 1, AMMO_COUNT, g_ammo[am].desc);
+        draw_text(ax0, ay0 - 20, buf, g_ammo[am].color, 0);
+        for (i = 0; i < MAX_ALLIES; i++) {
+            Entity *a = g_allies[i];
+            int yy = ay0 + (i == 0 ? 0 : 18);
+            if (a && a->active) {
+                sprintf(buf, "ALLY %d: %s  %d/%d", i + 1, g_specs[a->spec].name, a->hp, a->maxHp);
+                draw_text(ax0, yy, buf, RGB32(130, 200, 255), 0);
+            } else if (a || g_allyDeadT[i] > 0.0f) {
+                sprintf(buf, "ALLY %d: DOWN - back in %.0fs", i + 1,
+                        g_allyDeadT[i] > 0.0f ? g_allyDeadT[i] : 0.0f);
+                draw_text(ax0, yy, buf, RGB32(255, 140, 120), 0);
+            } else {
+                sprintf(buf, "ALLY %d: --", i + 1);
+                draw_text(ax0, yy, buf, COLOR_DIM, 0);
+            }
+        }
+    }
+
     /* 玩家最近一条模块提示（比如 TRACKS DESTROYED!） */
     if (g_pNoticeT[0] > 0.0f && g_pNotice[0][0]) {
         int w = (int)strlen(g_pNotice[0]) * 8;
@@ -5138,7 +5598,7 @@ static void draw_hud(void)
         int tanks = 0, bul = 0, par = 0;
         for (i = 0; i < MAX_ENTITIES; i++) {
             if (!g_ent[i].active) continue;
-            if (g_ent[i].type == T_TANK) tanks++;
+            if (g_ent[i].type == T_TANK && g_ent[i].team == 1) tanks++;
             else if (g_ent[i].type == T_BULLET) bul++;
         }
         for (i = 0; i < MAX_PARTICLES; i++) if (g_par[i].active) par++;
@@ -5146,7 +5606,7 @@ static void draw_hud(void)
                 g_fps, tanks, g_enemyMax, bul, par, g_wallCount, g_tuftCount, g_camX, g_camY);
         draw_text(20, WIN_H - 30, buf, COLOR_ACCENT, -1);
     } else {
-        sprintf(buf, "FPS %.1f   [TAB] map   [R] reset   [1-8] vehicle   [F] air support   [M] menu   [F1] debug   [ESC] quit", g_fps);
+        sprintf(buf, "FPS %.1f   [TAB] map   [R] reset   [1-8] vehicle   [X] ammo   [F] air support   [M] menu   [F1] debug   [ESC] quit", g_fps);
         draw_text(20, WIN_H - 30, buf, COLOR_DIM, 0);
     }
 
@@ -5185,7 +5645,12 @@ static void render(void)
         Entity *e = &g_ent[i];
         if (!e->active || e->type != T_TANK) continue;
         if (!in_view(e->x, e->y, 80.0f)) continue;
-        draw_tank_body(e, &g_shape[e->spec], g_specs[e->spec].body, g_specs[e->spec].trim, 1.0f);
+        /* 4.5：AI 队友用掺了亮蓝色的涂装，和敌人一眼区分 */
+        {
+            unsigned bcol = e->ally ? ally_body_col(g_specs[e->spec].body) : g_specs[e->spec].body;
+            unsigned tcol = e->ally ? ally_trim_col(g_specs[e->spec].trim) : g_specs[e->spec].trim;
+            draw_tank_body(e, &g_shape[e->spec], bcol, tcol, 1.0f);
+        }
         draw_tank_hp(e, &g_shape[e->spec]);
         draw_tank_notice(e);
     }
@@ -5284,7 +5749,7 @@ static void render_menu(void)
 
     /* 标题（中文走宽字符字体，不然 UTF-8 会乱码） */
     draw_text_w_c(WIN_W / 2, 100, L"嗯...我也不知道起什么名字好", RGB32(235, 244, 255), 1);
-    draw_text_c(WIN_W / 2, 162, "MiniEngine 4.4  -  MODULAR TANKS + SLOW GUIDED MISSILES + AIR COMBAT", COLOR_ACCENT, 0);
+    draw_text_c(WIN_W / 2, 162, "MiniEngine 4.5  -  BIG MAP + RICOCHET + AMMO TYPES + ALLY AI + SLOW BATTLE", COLOR_ACCENT, 0);
 
     /* 三个选项按钮：单机 / 双人 / 空战 */
     for (k = 0; k < 3; k++) {
@@ -5309,9 +5774,9 @@ static void render_menu(void)
     /* 当前选中项的说明 */
     {
         const wchar_t *cur = (g_menuSel == 0)
-            ? L"单机模式：一个人开坦克，场上最多同时 2 辆敌车；按 F 能叫飞机来空中支援。"
+            ? L"单机模式：一个人开坦克 + 2 个 AI 队友；X 切弹种（AP/HEAT/HE），斜着打会跳弹，节奏更慢。"
             : (g_menuSel == 1
-                ? L"双人模式：两个人一起打 AI，P1 蓝色中型坦克，P2 橙色步战车，P1 也能按 F 叫支援。"
+                ? L"双人模式：两个人一起打 AI，P1 蓝色中型坦克，P2 橙色步战车（P1 按 X、P2 按 . 切弹种）。"
                 : L"空战模式：6 架 1940 年代战机狗斗，按 1-6 换飞机，地上还有敌方防空车打你。");
         draw_text_w_c(WIN_W / 2, 552, cur, RGB32(190, 204, 222), -1);
     }
@@ -5406,6 +5871,27 @@ static void handle_hotkeys(void)
         if (key_pressed('6')) player_switch_vehicle(5);
         if (key_pressed('7')) player_switch_vehicle(6);
         if (key_pressed('8')) player_switch_vehicle(7);
+        /* 4.5 弹种切换：P1 按 X 循环 AP → HEAT → HE；双人时 P2 按 .（句号键）循环 */
+        if (key_pressed('X')) {
+            int pid = 0;
+            int am = (g_pAmmo[pid] + 1) % AMMO_COUNT;
+            g_pAmmo[pid] = am;
+            {
+                char b2[64];
+                snprintf(b2, sizeof(b2), "AMMO: %s", g_ammo[am].name);
+                if (pid == 0) hud_notice(b2, g_ammo[am].color, 1.3f);
+            }
+        }
+        if (key_pressed(VK_OEM_PERIOD)) {
+            int pid = 1;
+            if (g_numPlayers >= 2) {
+                int am = (g_pAmmo[pid] + 1) % AMMO_COUNT;
+                g_pAmmo[pid] = am;
+                snprintf(g_pNotice[1], sizeof(g_pNotice[1]), "AMMO: %s", g_ammo[am].name);
+                g_pNoticeT[1] = 1.3f;
+                g_pNoticeCol[1] = g_ammo[am].color;
+            }
+        }
         /* F：坦克对局中途起飞支援机 / 返航回到坦克 */
         if (key_pressed('F')) air_support_toggle();
     }
@@ -5486,7 +5972,7 @@ static void run_frames(int frames, int aimAndFire)
             for (k = 0; k < MAX_ENTITIES; k++) {
                 Entity *t = &g_ent[k];
                 float d;
-                if (!t->active || t->type != T_TANK) continue;
+                if (!t->active || t->type != T_TANK || t->team != 1) continue;
                 d = lenf(t->x - g_player->x, t->y - g_player->y);
                 if (d < best) { best = d; aim = t; }
             }
@@ -5528,6 +6014,7 @@ int main(void)
 
     srand(2026);
     g_qpcFreqInv = 1.0;
+    g_allyEnabled = 0;      /* 4.5：旧用例（1~10 节）照 4.4 场景跑，AI 队友放到第 11 节单独测试 */
     g_mouseX = WIN_W / 2;
     g_mouseY = WIN_H / 2;
 
@@ -5596,13 +6083,13 @@ int main(void)
         /* (1) 开局正好 2 辆敌车 */
         alive = 0;
         for (k = 0; k < MAX_ENTITIES; k++)
-            if (g_ent[k].active && g_ent[k].type == T_TANK) alive++;
+            if (g_ent[k].active && g_ent[k].type == T_TANK && g_ent[k].team == 1) alive++;
         printf("开局敌车数量: %d (必须 = %d)\n", alive, MAX_ENEMIES);
         if (alive != MAX_ENEMIES) ok = 0;
 
         /* (2) 打爆一辆的弹药架：必须殉爆秒杀；之后补刷回 2 辆，全程不超过 2 辆 */
         for (k = 0; k < MAX_ENTITIES; k++)
-            if (g_ent[k].active && g_ent[k].type == T_TANK) { t = &g_ent[k]; break; }
+            if (g_ent[k].active && g_ent[k].type == T_TANK && g_ent[k].team == 1) { t = &g_ent[k]; break; }
         if (!t) { ok = 0; printf("找不到敌车!\n"); }
         else {
             int killsBefore = g_kills;
@@ -5619,12 +6106,12 @@ int main(void)
             int j, a = 0;
             engine_frame(FIXED_DT);
             for (j = 0; j < MAX_ENTITIES; j++)
-                if (g_ent[j].active && g_ent[j].type == T_TANK) a++;
+                if (g_ent[j].active && g_ent[j].type == T_TANK && g_ent[j].team == 1) a++;
             if (a > maxAlive) maxAlive = a;
         }
         alive = 0;
         for (k = 0; k < MAX_ENTITIES; k++)
-            if (g_ent[k].active && g_ent[k].type == T_TANK) alive++;
+            if (g_ent[k].active && g_ent[k].type == T_TANK && g_ent[k].team == 1) alive++;
         printf("殉爆后 600 帧: 最大同时敌车=%d (必须 <= %d), 当前敌车=%d (必须 = %d)\n",
                maxAlive, MAX_ENEMIES, alive, MAX_ENEMIES);
         if (maxAlive > MAX_ENEMIES || alive != MAX_ENEMIES) ok = 0;
@@ -5633,7 +6120,7 @@ int main(void)
         reset_game();
         t = NULL;
         for (k = 0; k < MAX_ENTITIES; k++)
-            if (g_ent[k].active && g_ent[k].type == T_TANK) { t = &g_ent[k]; break; }
+            if (g_ent[k].active && g_ent[k].type == T_TANK && g_ent[k].team == 1) { t = &g_ent[k]; break; }
         if (t) {
             t->modHp[MOD_TRACKS] = 0.0f; t->repairT[MOD_TRACKS] = MOD_REPAIR_TIME;
             t->modHp[MOD_ENGINE] = 0.0f; t->repairT[MOD_ENGINE] = MOD_REPAIR_TIME;
@@ -5680,7 +6167,7 @@ int main(void)
         }
         for (k = 0; k < MAX_ENTITIES; k++) {
             Entity *en = &g_ent[k];
-            if (en->active && en->type == T_TANK) {
+            if (en->active && en->type == T_TANK && en->team == 1) {
                 en->modHp[MOD_ENGINE] = en->modMax[MOD_ENGINE] * 0.4f;
                 en->modHp[MOD_TURRET] = 0.0f;
                 en->repairT[MOD_TURRET] = 5.0f;
@@ -6082,7 +6569,7 @@ int main(void)
                 if (!g_airSupport || !sup || sup->spec != 4) ok = 0;
                 if (nearest_player(g_player->x, g_player->y) != NULL) { ok = 0; printf("支援时地面坦克还在被瞄准!\n"); }
                 for (k = 0; k < MAX_ENTITIES; k++)
-                    if (g_ent[k].active && g_ent[k].type == T_TANK && g_ent[k].spec != SPAA_SPEC) { tgtT = &g_ent[k]; break; }
+                    if (g_ent[k].active && g_ent[k].type == T_TANK && g_ent[k].team == 1 && g_ent[k].spec != SPAA_SPEC) { tgtT = &g_ent[k]; break; }
                 if (sup && tgtT) {
                     sup->x = g_player->x; sup->y = g_player->y - 300.0f;
                     sup->heading = 0.0f; sup->aim = 0.0f; sup->throttle = 0.4f; sup->hp = sup->maxHp = 500;
@@ -6111,7 +6598,7 @@ int main(void)
                 if (g_supPlane && g_supPlane->active) {
                     Entity *v = NULL;
                     for (k = 0; k < MAX_ENTITIES; k++)
-                        if (g_ent[k].active && g_ent[k].type == T_TANK) { v = &g_ent[k]; break; }
+                        if (g_ent[k].active && g_ent[k].type == T_TANK && g_ent[k].team == 1) { v = &g_ent[k]; break; }
                     g_supPlane->x = g_player->x + 190.0f; g_supPlane->y = g_player->y - 150.0f;
                     g_supPlane->heading = -0.4f; g_supPlane->aim = -0.4f; g_supPlane->throttle = 0.4f; g_supPlane->muzzle = 0.06f;
                     if (v) { v->x = g_player->x + 330.0f; v->y = g_player->y - 60.0f; v->update = NULL; }
@@ -6442,7 +6929,7 @@ int main(void)
                     air_support_toggle();
                     if (g_supPlane) {
                         for (k = 0; k < MAX_ENTITIES; k++)
-                            if (g_ent[k].active && g_ent[k].type == T_TANK) { v = &g_ent[k]; break; }
+                            if (g_ent[k].active && g_ent[k].type == T_TANK && g_ent[k].team == 1) { v = &g_ent[k]; break; }
                         for (k = 0; k < MAX_ENTITIES; k++)
                             if (g_ent[k].active && g_ent[k].type == T_PLANE && g_ent[k].team == 1) { pat = &g_ent[k]; break; }
                         g_supPlane->x = g_player->x + 170.0f; g_supPlane->y = g_player->y - 160.0f;
@@ -6574,7 +7061,7 @@ int main(void)
                 for (i10 = 0; i10 < MAX_ENTITIES; i10++) {
                     Entity *e = &g_ent[i10];
                     if (!e->active || e == pl10) continue;
-                    if (e->type == T_TANK && !dummy) dummy = e;
+                    if (e->type == T_TANK && e->team == 1 && !e->ally && !dummy) dummy = e;
                     else e->active = 0;
                 }
                 if (ox10 >= 0.0f && dummy && pl10) {
@@ -6781,6 +7268,464 @@ int main(void)
                 printf("10.5 8 种载具列队截图已保存: selftest_vehicles.bmp\n");
             }
 
+            g_planeSel = 3; g_gameMode = GM_TANK; g_numPlayers = 1; g_levelIdx = 0; g_menu = 0;
+            srand(2026);
+            memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+            g_mouseDown = 0; g_mousePrev = 0;
+            reset_game();
+        }
+
+        /* ============================================================
+         * 11. 4.5 自检：超大地图 / 坦克炮威力暴涨 / 跳弹机制 / 三种弹种切换 /
+         *     AI 队友（会打人、会阵亡重生）/ 整体慢节奏（降速、拉长装填、刷新延迟）
+         * ============================================================ */
+        printf("\n===== 11. 4.5 新内容自检 =====\n");
+        {
+            int i11, f11;
+
+            /* 11.1 五张地图全部再放大一档：6370x4410 */
+            {
+                int allOk = 1, keep = g_levelIdx;
+                for (lv = 0; lv < LEVEL_COUNT; lv++) {
+                    g_levelIdx = lv;
+                    reset_game();
+                    printf("11.1 地图%d %-13s %.0fx%.0f | 障碍 %d/%d  草丛 %d/%d\n",
+                           lv + 1, g_level->name, g_level->worldW, g_level->worldH,
+                           g_wallCount, MAX_WALLS, g_tuftCount, MAX_TUFT);
+                    if (g_level->worldW < 6300.0f || g_level->worldH < 4300.0f ||
+                        g_wallCount > MAX_WALLS || g_tuftCount > MAX_TUFT) allOk = 0;
+                }
+                g_levelIdx = keep;
+                printf("  %s\n", allOk ? "[PASS] 5 张地图全部 >= 6300x4300，障碍不超上限" : "[FAIL] 地图尺寸不达标");
+                if (!allOk) ok = 0;
+            }
+
+            /* 11.2 每一辆坦克炮威力都大幅提高 + 节奏慢很多（速度大降、装填拉长、敌车刷新延迟、队友重生慢） */
+            {
+                static const float needP[VEHICLE_COUNT] = { 25.0f, 50.0f, 95.0f, 130.0f, 17.0f, 32.0f, 300.0f, 14.0f };
+                static const float needE[VEHICLE_COUNT] = { 16.0f, 30.0f, 60.0f, 78.0f, 12.0f, 22.0f, 120.0f, 7.5f };
+                static const float capSpdP[VEHICLE_COUNT] = { 185.0f, 140.0f, 85.0f, 110.0f, 165.0f, 110.0f, 120.0f, 170.0f };
+                static const float capSpdE[VEHICLE_COUNT] = { 60.0f, 110.0f, 82.0f, 110.0f, 160.0f, 105.0f, 120.0f, 150.0f };
+                static const float capCdP[VEHICLE_COUNT]  = { 1.00f, 0.85f, 2.00f, 2.90f, 0.35f, 0.38f, 5.00f, 0.25f };
+                int q, dmgBad = 0, paceBad = 0;
+                for (q = 0; q < VEHICLE_COUNT; q++) {
+                    if (g_playerSpecs[q].damage < needP[q] - 0.01f) dmgBad = 1;
+                    if (g_specs[q].damage < needE[q] - 0.01f) dmgBad = 1;
+                    if (g_playerSpecs[q].speed > capSpdP[q] + 0.01f) paceBad = 1;
+                    if (g_specs[q].speed > capSpdE[q] + 0.01f) paceBad = 1;
+                    if (g_playerSpecs[q].fireCd > capCdP[q] + 0.001f) paceBad = 1;
+                }
+                if (ENEMY_RESPAWN_DELAY < 3.0f) paceBad = 1;
+                if (ALLY_RESPAWN_TIME < 10.0f) paceBad = 1;
+                printf("11.2 坦克炮威力: 玩家 轻%.0f 中%.0f 重%.0f 狙%.0f 步战%.0f BMPT%.0f CM25 %.0f 防空%.0f | 敌方 轻%.0f 中%.0f 重%.0f 狙%.0f 步战%.0f BMPT%.0f CM25 %.0f 防空%.1f\n",
+                       g_playerSpecs[0].damage, g_playerSpecs[1].damage, g_playerSpecs[2].damage,
+                       g_playerSpecs[3].damage, g_playerSpecs[4].damage, g_playerSpecs[5].damage,
+                       g_playerSpecs[6].damage, g_playerSpecs[7].damage,
+                       g_specs[0].damage, g_specs[1].damage, g_specs[2].damage, g_specs[3].damage,
+                       g_specs[4].damage, g_specs[5].damage, g_specs[6].damage, g_specs[7].damage);
+                printf("     玩家速度/装填: 中%.0f px/s %.2fs 重%.0f px/s %.2fs 狙%.0f px/s %.2fs (4.4 是 190/0.35、110/0.90、150/1.40)\n",
+                       g_playerSpecs[1].speed, g_playerSpecs[1].fireCd,
+                       g_playerSpecs[2].speed, g_playerSpecs[2].fireCd,
+                       g_playerSpecs[3].speed, g_playerSpecs[3].fireCd);
+                printf("     慢节奏: 敌车补刷延迟 %.1fs, AI 队友重生 %.0fs  %s %s\n",
+                       ENEMY_RESPAWN_DELAY, ALLY_RESPAWN_TIME,
+                       dmgBad ? "[威力FAIL]" : "[威力PASS]",
+                       paceBad ? "[节奏FAIL]" : "[节奏PASS]");
+                if (dmgBad || paceBad) ok = 0;
+            }
+
+            /* 11.3 弹种切换：P1 按 X 循环 AP → HEAT → HE → AP；双人模式 P2 按 . 也循环 */
+            {
+                int k, seqOk = 1, p2ok = 1;
+                srand(2026);
+                g_planeSel = 3; g_gameMode = GM_TANK; g_numPlayers = 2; g_levelIdx = 0; g_menu = 0;
+                memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                g_mouseDown = 0; g_mousePrev = 0;
+                reset_game();
+                if (g_pAmmo[0] != AMMO_AP || g_pAmmo[1] != AMMO_AP) seqOk = 0;
+                for (k = 0; k < 3; k++) {
+                    g_key['X'] = 1; g_keyPrev['X'] = 0;
+                    handle_hotkeys();
+                    g_key['X'] = 0; g_keyPrev['X'] = 0;
+                    printf("11.3 P1 按 X #%d → 弹种 %s (伤害×%.2f 初速×%.2f 跳弹阈值 %.2f)\n",
+                           k + 1, g_ammo[g_pAmmo[0]].name, g_ammo[g_pAmmo[0]].dmgMul,
+                           g_ammo[g_pAmmo[0]].spdMul, g_ammo[g_pAmmo[0]].ricoCos);
+                    if (g_pAmmo[0] != (AMMO_AP + 1 + k) % AMMO_COUNT) seqOk = 0;
+                }
+                if (g_pAmmo[0] != AMMO_AP) seqOk = 0;
+                for (k = 0; k < 2; k++) {
+                    g_key[VK_OEM_PERIOD] = 1; g_keyPrev[VK_OEM_PERIOD] = 0;
+                    handle_hotkeys();
+                    g_key[VK_OEM_PERIOD] = 0; g_keyPrev[VK_OEM_PERIOD] = 0;
+                    if (g_pAmmo[1] != (AMMO_AP + 1 + k) % AMMO_COUNT) p2ok = 0;
+                }
+                printf("      双人 P2 按 . 两次 → 弹种 %s  P1循环=%s P2循环=%s\n",
+                       g_ammo[g_pAmmo[1]].name, seqOk ? "OK" : "FAIL", p2ok ? "OK" : "FAIL");
+                if (!seqOk || !p2ok) ok = 0;
+            }
+
+            /* 11.4 弹种效果（实弹检查伤害/初速/存活时间/颜色）+ 跳弹机制（AP 斜擦侧面被弹开、HEAT 同角度照样打穿、HE 绝不跳、AP 正面命中不跳） */
+            {
+                float ox = -1.0f, oy = -1.0f;
+                int gy, gx, s;
+                Entity *pl, *dummy = NULL;
+                srand(2026);
+                g_planeSel = 3; g_gameMode = GM_TANK; g_numPlayers = 1; g_levelIdx = 0; g_menu = 0;
+                memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                g_mouseDown = 0; g_mousePrev = 0;
+                reset_game();
+                pl = g_player;
+
+                /* 找一条 560 像素没有障碍的空跑道 */
+                for (gy = 200; gy < (int)g_level->worldH - 200 && ox < 0.0f; gy += 60) {
+                    for (gx = 200; gx < (int)g_level->worldW - 760 && ox < 0.0f; gx += 60) {
+                        int good = 1;
+                        for (s = 0; s <= 560; s += 14) {
+                            float fx = (float)gx + (float)s, fy = (float)gy;
+                            if (point_in_wall(fx, fy) || point_in_wall(fx, fy + 34.0f) || point_in_wall(fx, fy - 34.0f)) { good = 0; break; }
+                        }
+                        if (good) { ox = (float)gx; oy = (float)gy; }
+                    }
+                }
+                /* 冻结所有人，只留一个敌方固定靶车 */
+                for (i11 = 0; i11 < MAX_ENTITIES; i11++) {
+                    Entity *e = &g_ent[i11];
+                    if (!e->active || e == pl) continue;
+                    if (e->type == T_TANK && e->team == 1 && !e->ally && !dummy) dummy = e;
+                    else kill(e);
+                }
+                if (ox < 0.0f || !dummy || !pl) { printf("  [FAIL] 找不到测试跑道/靶车\n"); ok = 0; }
+                else {
+                    dummy->update = NULL; dummy->vx = dummy->vy = 0.0f;
+                    dummy->x = ox + 300.0f; dummy->y = oy;
+                    dummy->r = g_specs[dummy->spec].radius;
+                    dummy->hp = dummy->maxHp = 4000;    /* 满血，方便看掉血 */
+                    dummy->modHp[0] = dummy->modHp[1] = dummy->modHp[2] = dummy->modHp[3] = dummy->modHp[4] = 99999.0f;
+                    dummy->heading = 0.0f; dummy->aim = PI_F;
+                    pl->x = ox; pl->y = oy; pl->vx = pl->vy = 0.0f;
+                    pl->heading = 0.0f; pl->aim = 0.0f;
+                    g_camX = clampf(ox - 380.0f, 0.0f, g_level->worldW - WIN_W);
+                    g_camY = clampf(oy - 350.0f, 0.0f, g_level->worldH - WIN_H);
+
+                    /* A) 三种弹种实弹检查（默认中型 MEDIUM，基础伤害 50、初速 900） */
+                    {
+                        float base = g_playerSpecs[pl->spec].damage;
+                        float bsp = g_playerSpecs[pl->spec].bulletSpeed;
+                        int t, fireOk = 1;
+                        printf("11.4a 弹种实弹（%s 基础伤害 %.0f 初速 %.0f）:\n", g_specs[pl->spec].name, base, bsp);
+                        for (t = 0; t < AMMO_COUNT; t++) {
+                            Entity *b = NULL;
+                            float wantDmg = base * g_ammo[t].dmgMul;
+                            float wantSpd = bsp * g_ammo[t].spdMul;
+                            float sp;
+                            g_pAmmo[0] = t;
+                            pl->x = ox; pl->y = oy; pl->vx = pl->vy = 0.0f;
+                            pl->heading = 0.0f; pl->aim = 0.0f; pl->cooldown = 0.0f;
+                            g_mouseX = (int)(dummy->x - g_camX);
+                            g_mouseY = (int)(dummy->y - g_camY);
+                            g_mouseDown = 1; g_mousePrev = 0;
+                            engine_frame(FIXED_DT);
+                            g_mouseDown = 0; g_mousePrev = 0;
+                            for (i11 = 0; i11 < MAX_ENTITIES; i11++) {
+                                Entity *e = &g_ent[i11];
+                                if (e->active && e->type == T_BULLET && e->team == 0 && e->shell) { b = e; break; }
+                            }
+                            if (!b) { fireOk = 0; printf("      %s: 没打出炮弹 [FAIL]\n", g_ammo[t].name); continue; }
+                            sp = lenf(b->vx, b->vy);
+                            printf("      %s: shell=%d 伤害 %.1f(应 %.1f) 初速 %.0f(应 %.0f) 寿命 %.2fs 颜色=%06X(应 %06X) %s\n",
+                                   g_ammo[t].name, b->shell, b->damage, wantDmg, sp, wantSpd, b->life,
+                                   b->color, g_ammo[t].color,
+                                   (b->ammo == t && fabsf(b->damage - wantDmg) < 0.05f &&
+                                    fabsf(sp - wantSpd) < wantSpd * 0.03f &&
+                                    b->life > (t == AMMO_AP ? 1.55f : 1.93f) && b->color == g_ammo[t].color) ? "[PASS]" : "[FAIL]");
+                            if (!(b->ammo == t && fabsf(b->damage - wantDmg) < 0.05f &&
+                                  fabsf(sp - wantSpd) < wantSpd * 0.03f &&
+                                  b->life > (t == AMMO_AP ? 1.55f : 1.93f) && b->color == g_ammo[t].color)) fireOk = 0;
+                            kill(b);
+                        }
+                        /* 给靶车回满血，准备跳弹测试 */
+                        dummy->hp = dummy->maxHp = 4000;
+                        dummy->modHp[0] = dummy->modHp[1] = dummy->modHp[2] = dummy->modHp[3] = dummy->modHp[4] = 99999.0f;
+                        if (!fireOk) ok = 0;
+                    }
+
+                    /* B) 跳弹机制：手动造一颗炮弹贴着靶车侧面斜擦过去 */
+                    {
+                        float ca, sa, ang;
+                        int hpBefore, hpAfter;
+                        Entity *b;
+                        ca = cosf(dummy->heading); sa = sinf(dummy->heading);
+                        (void)ca; (void)sa;
+
+                        /* B1: AP 斜擦侧面（炮弹方向和侧面夹角只有约 0.18 rad → 余弦 0.18 < 0.42）→ 跳弹！ */
+                        dummy->hp = dummy->maxHp = 4000;
+                        hpBefore = dummy->hp;
+                        ang = 0.18f;
+                        b = spawn(T_BULLET);
+                        if (b) {
+                            b->type = T_BULLET; b->active = 1;
+                            b->x = dummy->x - 10.0f; b->y = dummy->y - 24.0f;
+                            b->vx = cosf(ang) * 800.0f; b->vy = sinf(ang) * 800.0f;
+                            b->r = 4.0f; b->life = 1.6f; b->team = 0; b->damage = 50.0f;
+                            b->shell = 1; b->ammo = AMMO_AP; b->color = g_ammo[AMMO_AP].color;
+                            b->update = upd_bullet;
+                        }
+                        engine_frame(FIXED_DT);
+                        hpAfter = dummy->hp;
+                        printf("11.4b 跳弹[AP 斜擦侧面 0.18rad]: 炮弹还活着=%s 跳弹次数=%d 靶车掉血=%d (应活着/1次/0)\n",
+                               (b && b->active) ? "YES" : "NO", b ? b->rico : -1, hpBefore - hpAfter);
+                        if (!b || !b->active || b->rico != 1 || hpAfter != hpBefore) { printf("  [FAIL] AP 该跳弹却没跳\n"); ok = 0; }
+                        else printf("  [PASS] AP 被装甲弹开（RICOCHET! 火花 + 飘字）\n");
+                        if (b && b->active) kill(b);
+
+                        /* B2: HEAT 同样角度 → 几乎不跳（0.18 >= 0.12）→ 打穿掉血 */
+                        dummy->hp = dummy->maxHp = 4000;
+                        hpBefore = dummy->hp;
+                        b = spawn(T_BULLET);
+                        if (b) {
+                            b->type = T_BULLET; b->active = 1;
+                            b->x = dummy->x - 10.0f; b->y = dummy->y - 24.0f;
+                            b->vx = cosf(ang) * 680.0f; b->vy = sinf(ang) * 680.0f;
+                            b->r = 4.6f; b->life = 2.0f; b->team = 0; b->damage = 50.0f * g_ammo[AMMO_HEAT].dmgMul;
+                            b->shell = 1; b->ammo = AMMO_HEAT; b->color = g_ammo[AMMO_HEAT].color;
+                            b->update = upd_bullet;
+                        }
+                        engine_frame(FIXED_DT);
+                        hpAfter = dummy->hp;
+                        printf("      跳弹[HEAT 同角度]: 跳弹次数=%d 靶车掉血=%d (应 0 次 / > 60，含破甲溅射)\n",
+                               b ? b->rico : -1, hpBefore - hpAfter);
+                        if (!b || b->rico != 0 || hpBefore - hpAfter < 60) { printf("  [FAIL] HEAT 应该不跳弹并打穿\n"); ok = 0; }
+                        else printf("  [PASS] HEAT 几乎不跳弹，同角度照样打穿\n");
+
+                        /* B3: HE 同角度 → 绝不跳弹，且高爆溅射范围大 */
+                        dummy->hp = dummy->maxHp = 4000;
+                        dummy->modHp[0] = dummy->modHp[1] = dummy->modHp[2] = dummy->modHp[3] = dummy->modHp[4] = 99999.0f;
+                        hpBefore = dummy->hp;
+                        b = spawn(T_BULLET);
+                        if (b) {
+                            b->type = T_BULLET; b->active = 1;
+                            b->x = dummy->x - 10.0f; b->y = dummy->y - 24.0f;
+                            b->vx = cosf(ang) * 600.0f; b->vy = sinf(ang) * 600.0f;
+                            b->r = 5.8f; b->life = 2.0f; b->team = 0; b->damage = 50.0f * g_ammo[AMMO_HE].dmgMul;
+                            b->shell = 1; b->ammo = AMMO_HE; b->color = g_ammo[AMMO_HE].color;
+                            b->update = upd_bullet;
+                        }
+                        engine_frame(FIXED_DT);
+                        hpAfter = dummy->hp;
+                        printf("      跳弹[HE 同角度]: 跳弹次数=%d 靶车掉血=%d (应 0 次 / > 30，带大范围溅射)\n",
+                               b ? b->rico : -1, hpBefore - hpAfter);
+                        if (!b || b->rico != 0 || hpBefore - hpAfter < 30) { printf("  [FAIL] HE 应该不跳弹并爆炸\n"); ok = 0; }
+                        else printf("  [PASS] HE 绝不跳弹，命中直接大爆炸\n");
+
+                        /* B4: AP 正面垂直命中 → 入射角 0°（余弦 1.0）→ 不跳弹，全额伤害 */
+                        dummy->hp = dummy->maxHp = 4000;
+                        dummy->modHp[0] = dummy->modHp[1] = dummy->modHp[2] = dummy->modHp[3] = dummy->modHp[4] = 99999.0f;
+                        hpBefore = dummy->hp;
+                        b = spawn(T_BULLET);
+                        if (b) {
+                            b->type = T_BULLET; b->active = 1;
+                            b->x = dummy->x - 30.0f; b->y = dummy->y;
+                            b->vx = 800.0f; b->vy = 0.0f;
+                            b->r = 4.0f; b->life = 1.6f; b->team = 0; b->damage = 50.0f;
+                            b->shell = 1; b->ammo = AMMO_AP; b->color = g_ammo[AMMO_AP].color;
+                            b->update = upd_bullet;
+                        }
+                        engine_frame(FIXED_DT);
+                        hpAfter = dummy->hp;
+                        printf("      跳弹[AP 正面 0°]: 跳弹次数=%d 靶车掉血=%d (应 0 次 / = 50)\n",
+                               b ? b->rico : -1, hpBefore - hpAfter);
+                        if (!b || b->rico != 0 || hpBefore - hpAfter != 50) { printf("  [FAIL] AP 正面应该直接打穿\n"); ok = 0; }
+                        else printf("  [PASS] AP 正对着打不跳弹，正常穿甲\n");
+                    }
+                }
+            }
+
+            /* 11.5 慢节奏刷新：打死一辆敌车后不会立刻补，要等 ENEMY_RESPAWN_DELAY 秒才补下一辆 */
+            {
+                int i12, alive;
+                g_allyEnabled = 0;
+                srand(2026);
+                g_planeSel = 3; g_gameMode = GM_TANK; g_numPlayers = 1; g_levelIdx = 0; g_menu = 0;
+                memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                reset_game();
+                if (g_player) {
+                    int mm;
+                    g_pHp[0] = 99999; g_pMaxHp[0] = 99999; g_player->hp = g_player->maxHp = 99999;
+                    for (mm = 0; mm < MOD_COUNT; mm++) g_player->modHp[mm] = 1e9f;   /* 防止挨炮打爆弹药架导致提前 GAME OVER */
+                }
+                for (i12 = 0; i12 < MAX_ENTITIES; i12++)
+                    if (g_ent[i12].active && g_ent[i12].type == T_TANK && g_ent[i12].team == 1) { module_break(&g_ent[i12], MOD_AMMO); break; }
+                /* 1 秒后：只补了 0 辆（还在等） */
+                for (f11 = 0; f11 < 60; f11++) engine_frame(FIXED_DT);
+                alive = 0;
+                for (i12 = 0; i12 < MAX_ENTITIES; i12++)
+                    if (g_ent[i12].active && g_ent[i12].type == T_TANK && g_ent[i12].team == 1) alive++;
+                printf("11.5 慢节奏补刷: 击毁 1 辆后 1.0s 场上敌车=%d (应 = 1，还在等 %.1fs 延迟)\n", alive, ENEMY_RESPAWN_DELAY);
+                if (alive != 1) ok = 0;
+                /* 再等 4 秒：延迟结束，补回第 2 辆 */
+                for (f11 = 0; f11 < 240; f11++) engine_frame(FIXED_DT);
+                alive = 0;
+                for (i12 = 0; i12 < MAX_ENTITIES; i12++)
+                    if (g_ent[i12].active && g_ent[i12].type == T_TANK && g_ent[i12].team == 1) alive++;
+                printf("      再等 4.0s: 场上敌车=%d (应 = 2)  %s\n", alive, alive == 2 ? "[PASS]" : "[FAIL]");
+                if (alive != 2) ok = 0;
+            }
+
+            /* 11.6 AI 队友：开局 2 个蓝色队友会自己打敌人；被打爆不加分；ALLY_RESPAWN_TIME 秒后重生 */
+            {
+                int i12, allyCnt = 0, enemyCnt = 0, shotSeen = 0, hurtSeen = 0;
+                int maxE = 0, maxA = 0, kills0, score0, respawnOk = 0;
+                Entity *al, *en = NULL;
+                g_allyEnabled = 1;
+                srand(2026);
+                g_planeSel = 3; g_gameMode = GM_TANK; g_numPlayers = 1; g_levelIdx = 0; g_menu = 0;
+                memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                g_mouseDown = 0; g_mousePrev = 0;
+                reset_game();
+                if (g_player) {
+                    int mm;
+                    g_pHp[0] = 99999; g_pMaxHp[0] = 99999; g_player->hp = g_player->maxHp = 99999;
+                    for (mm = 0; mm < MOD_COUNT; mm++) g_player->modHp[mm] = 1e9f;
+                }
+                for (i12 = 0; i12 < MAX_ENTITIES; i12++) {
+                    Entity *e = &g_ent[i12];
+                    if (!e->active || e->type != T_TANK) continue;
+                    if (e->ally && e->team == 0) allyCnt++;
+                    if (e->team == 1) { enemyCnt++; if (!en) en = e; }
+                }
+                printf("11.6 AI 队友: 开局队友=%d/%d 敌车=%d/%d  %s\n", allyCnt, MAX_ALLIES, enemyCnt, MAX_ENEMIES,
+                       (allyCnt == MAX_ALLIES && enemyCnt == MAX_ENEMIES) ? "[PASS]" : "[FAIL]");
+                if (allyCnt != MAX_ALLIES || enemyCnt != MAX_ENEMIES) ok = 0;
+
+                /* 把一辆敌车挪到 1 号队友正前方 380 像素处并定住，看队友能不能自己瞄准开火打掉血 */
+                al = g_allies[0];
+                if (al && al->active && en) {
+                    int tr, placed = 0;
+                    for (tr = 0; tr < 48 && !placed; tr++) {
+                        float a2 = (float)tr * (2.0f * PI_F / 48.0f);
+                        float tx = al->x + cosf(a2) * 380.0f, ty = al->y + sinf(a2) * 380.0f;
+                        if (tx < 60.0f || ty < 60.0f || tx > g_level->worldW - 60.0f || ty > g_level->worldH - 60.0f) continue;
+                        if (point_in_wall(tx, ty)) continue;
+                        if (!los_clear(al->x, al->y, tx, ty)) continue;     /* 中间不能隔着楼/河，不然队友看不见不开火 */
+                        en->x = tx; en->y = ty; en->vx = en->vy = 0.0f; en->update = NULL;
+                        placed = 1;
+                    }
+                    en->hp = en->maxHp;          /* 满血开始记录 */
+                    if (!placed) { printf("  [FAIL] 队友周围找不到能开火的空地\n"); ok = 0; }
+                    for (f11 = 0; f11 < 900; f11++) {     /* 15 秒 */
+                        int j, ec = 0, ac = 0;
+                        engine_frame(FIXED_DT);
+                        for (j = 0; j < MAX_ENTITIES; j++) {
+                            Entity *e = &g_ent[j];
+                            if (!e->active) continue;
+                            if (e->type == T_BULLET && e->team == 0 && e->shell && e->color == RGB32(150, 220, 255)) shotSeen = 1;
+                            if (e->type != T_TANK) continue;
+                            if (e->ally && e->team == 0) ac++;
+                            if (e->team == 1) ec++;
+                        }
+                        if (ec > maxE) maxE = ec;
+                        if (ac > maxA) maxA = ac;
+                        if (!en->active || en->hp < en->maxHp) hurtSeen = 1;
+                    }
+                    printf("      队友打了 15 秒: 队友开火=%s 敌车被打掉血/击毁=%s 同时最多敌车=%d(<=2) 最多队友=%d(<=2)\n",
+                           shotSeen ? "YES" : "NO", hurtSeen ? "YES" : "NO", maxE, maxA);
+                    if (!shotSeen || !hurtSeen || maxE > MAX_ENEMIES || maxA > MAX_ALLIES) { printf("  [FAIL] AI 队友没起作用\n"); ok = 0; }
+                    else printf("  [PASS] AI 队友会自己找敌人开火、能打伤敌车，且敌车始终不超过 2 辆\n");
+                } else { printf("  [FAIL] 找不到队友/敌车\n"); ok = 0; }
+
+                /* 测试阵亡重生：先把所有敌车定住挪到角落，再打爆 1 号队友 */
+                for (i12 = 0; i12 < MAX_ENTITIES; i12++) {
+                    Entity *e = &g_ent[i12];
+                    if (!e->active || e->type != T_TANK || e->team != 1) continue;
+                    e->update = NULL; e->vx = e->vy = 0.0f;
+                    e->x = g_level->worldW - 70.0f; e->y = g_level->worldH - 70.0f;
+                }
+                kills0 = g_kills; score0 = g_score;
+                al = g_allies[0];
+                if (al && al->active) {
+                    module_break(al, MOD_AMMO);
+                    printf("      1 号队友弹药架殉爆: 存活=%d 击杀+%d 分数+%d (应 0/0/0，队友阵亡不记分)\n",
+                           al->active, g_kills - kills0, g_score - score0);
+                    if (al->active || g_kills != kills0 || g_score != score0) ok = 0;
+                    if (g_player) {
+                        int mm;
+                        g_pHp[0] = 99999; g_pMaxHp[0] = 99999; g_player->hp = g_player->maxHp = 99999;
+                        for (mm = 0; mm < MOD_COUNT; mm++) g_player->modHp[mm] = 1e9f;
+                    }
+                    for (f11 = 0; f11 < (int)((ALLY_RESPAWN_TIME + 1.5f) * 60.0f); f11++) engine_frame(FIXED_DT);
+                    allyCnt = 0;
+                    for (i12 = 0; i12 < MAX_ENTITIES; i12++)
+                        if (g_ent[i12].active && g_ent[i12].type == T_TANK && g_ent[i12].ally && g_ent[i12].team == 0) allyCnt++;
+                    respawnOk = (allyCnt == MAX_ALLIES && g_allies[0] && g_allies[0]->active);
+                    printf("      等了 %.0fs 后: 队友=%d/%d 1号重生=%s  %s\n", ALLY_RESPAWN_TIME + 1.5f,
+                           allyCnt, MAX_ALLIES, (g_allies[0] && g_allies[0]->active) ? "YES" : "NO",
+                           respawnOk ? "[PASS]" : "[FAIL]");
+                    if (!respawnOk) ok = 0;
+                } else { printf("  [FAIL] 1 号队友不在场上\n"); ok = 0; }
+            }
+
+            /* 11.7 截图：AI 队友 + 弹种/队友面板 + 跳弹火花与 RICOCHET! 飘字 */
+            {
+                float ox = -1.0f, oy = -1.0f;
+                int gy, gx, s, i12;
+                Entity *en = NULL, *pl;
+                srand(2026);
+                g_allyEnabled = 1;
+                g_planeSel = 3; g_gameMode = GM_TANK; g_numPlayers = 1; g_levelIdx = 0; g_menu = 0;
+                memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                g_mouseDown = 0; g_mousePrev = 0;
+                reset_game();
+                pl = g_player;
+                /* 截图用跑道：上下都留足空间，保证镜头不贴边、车摆出来在画面正中间 */
+                for (gy = 440; gy < (int)g_level->worldH - 460 && ox < 0.0f; gy += 60) {
+                    for (gx = 200; gx < (int)g_level->worldW - 760 && ox < 0.0f; gx += 60) {
+                        int good = 1;
+                        for (s = 0; s <= 560; s += 14) {
+                            float fx = (float)gx + (float)s, fy = (float)gy;
+                            if (point_in_wall(fx, fy) || point_in_wall(fx, fy + 34.0f) || point_in_wall(fx, fy - 34.0f)) { good = 0; break; }
+                        }
+                        if (good) { ox = (float)gx; oy = (float)gy; }
+                    }
+                }
+                for (i12 = 0; i12 < MAX_ENTITIES; i12++) {
+                    Entity *e = &g_ent[i12];
+                    if (!e->active || e == pl) continue;
+                    if (e->ally && e->type == T_TANK) continue;
+                    if (e->type == T_TANK && e->team == 1 && !en) { en = e; continue; }
+                    kill(e);
+                }
+                if (ox >= 0.0f && pl && en && g_allies[0] && g_allies[1]) {
+                    Entity *a0 = g_allies[0], *a1 = g_allies[1];
+                    pl->x = ox + 10.0f; pl->y = oy; pl->vx = pl->vy = 0.0f;
+                    pl->heading = 0.0f; pl->aim = -0.04f;
+                    g_pHp[0] = pl->hp = (int)(g_playerSpecs[pl->spec].hp * 0.82f);
+                    g_pMaxHp[0] = pl->maxHp = (int)g_playerSpecs[pl->spec].hp;
+                    g_pAmmo[0] = AMMO_HEAT;
+                    a0->x = ox + 108.0f; a0->y = oy; a0->vx = a0->vy = 0.0f;
+                    a0->heading = 0.0f; a0->aim = 0.05f; a0->odo = 96.0f;
+                    a0->hp = (int)(a0->maxHp * 0.68f); a0->update = NULL;
+                    a1->x = ox + 190.0f; a1->y = oy; a1->vx = a1->vy = 0.0f;
+                    a1->heading = 0.0f; a1->aim = 0.0f; a1->odo = 152.0f; a1->update = NULL;
+                    en->x = ox + 335.0f; en->y = oy; en->vx = en->vy = 0.0f;
+                    en->heading = 0.12f; en->aim = PI_F + 0.08f; en->odo = 64.0f;
+                    en->hp = (int)(en->maxHp * 0.62f); en->update = NULL;
+                    g_flash = 0.0f; g_shake = 0.0f; g_shakeX = g_shakeY = 0.0f;
+                    float_clear();
+                    burst(en->x - 16.0f, en->y + 4.0f, 14, RGB32(255, 238, 180), 320.0f);
+                    ring_spawn(en->x - 10.0f, en->y, 2.0f, 36.0f, 0.60f, RGB32(255, 230, 160), 2.4f);
+                    float_text_spawn(en->x - 14.0f, en->y - 46.0f, RGB32(255, 226, 150), 0, "RICOCHET!");
+                    g_time = 0.0f;
+                    g_camX = clampf(ox - 110.0f, 0.0f, g_level->worldW - WIN_W);
+                    g_camY = clampf(oy - 350.0f, 0.0f, g_level->worldH - WIN_H);
+                    render();
+                    save_bmp("selftest_ally.bmp");
+                    printf("11.7 4.5 截图已保存: selftest_ally.bmp (AI 队友蓝涂装 + 切弹种 + 跳弹火花)\n");
+                } else {
+                    printf("11.7 [WARN] 截图条件不满足，跳过\n");
+                }
+            }
+
+            g_allyEnabled = 0;
             g_planeSel = 3; g_gameMode = GM_TANK; g_numPlayers = 1; g_levelIdx = 0; g_menu = 0;
             srand(2026);
             memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
