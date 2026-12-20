@@ -1,0 +1,3067 @@
+/* ============================================================================
+ *  MiniEngine 4.0  ——  2D 坦克引擎（纯 C / Win32 / GDI 软件渲染）
+ *  在 3.0 基础上新增：模块化损伤（含弹药架殉爆）、只刷 2 辆敌车、玩家换车
+ *
+ *  4.0 新增：
+ *    1) 模块化损伤：每辆车 5 个独立模块——发动机、履带、火炮、炮塔座圈、弹药架
+ *       打中哪个模块由炮弹落点决定（侧面=履带，车尾=发动机/弹药架，炮塔=火炮/座圈）
+ *       发动机坏→速度 45%；履带坏→速度 40%；火炮坏→不能开火；炮塔座圈坏→炮塔转得极慢
+ *       弹药架耐久归零→殉爆，整辆车直接炸掉（大爆炸、高伤害）
+ *       被打坏的普通模块 7 秒后自动抢修到 50% 耐久
+ *    2) 场上同时最多只有 2 辆敌方坦克，打死一辆才补一辆
+ *    3) 玩家可以按 1/2/3/4 随时切换载具：轻型 / 中型 / 重型 / 狙击（血量按比例保留）
+ *
+ *  3.0 的特性（全部保留）：
+ *    大地图 + 摄像机（世界 2600x1800，视野 1120x700）、俯视坦克外形、四型坦克、
+ *    三张地图（旷野/城市/河谷）、场景活性、残骸、右上角小地图
+ *
+ *  编译：
+ *    gcc -O2 -Wall -Wextra -std=c11 game_engine.c -o game_engine.exe -lgdi32 -lwinmm -mwindows
+ *    gcc -O2 -Wall -Wextra -std=c11 game_engine.c -o selftest.exe     -lgdi32 -lwinmm -DSELFTEST
+ *
+ *  操作：WASD 移动，鼠标瞄准，左键/空格 开火，1-4 换车，TAB 切地图，R 重开，F1 调试，ESC 退出
+ * ==========================================================================*/
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <mmsystem.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
+
+/* =========================== 0. 全局配置 ================================= */
+
+#define RGB32(r, g, b)   (((unsigned)(r) << 16) | ((unsigned)(g) << 8) | (unsigned)(b))
+
+#define WIN_W            1120
+#define WIN_H            700
+#define MAX_ENTITIES     512
+#define MAX_PARTICLES    2048
+#define MAX_WALLS        200
+#define MAX_WRECKS       16
+#define MAX_TUFT         560
+#define FIXED_DT         (1.0f / 60.0f)
+#define MAX_STEPS_PER_FRAME 5
+
+#define PI_F             3.14159265f
+
+#define PLAYER_ACCEL     2200.0f
+#define PLAYER_DAMP      9.0f
+#define PLAYER_RADIUS    25.0f
+#define PLAYER_HP        200
+
+#define COLOR_ACCENT     RGB32(80, 220, 200)
+#define COLOR_PLAYER     RGB32(96, 196, 236)
+#define COLOR_BULLET     RGB32(255, 230, 120)
+#define COLOR_TEXT       RGB32(230, 238, 250)
+#define COLOR_DIM        RGB32(140, 152, 170)
+
+/* =========================== 1. 工具函数 ================================= */
+
+#if defined(__GNUC__)
+#define UNUSED_FN __attribute__((unused))
+#else
+#define UNUSED_FN
+#endif
+
+static UNUSED_FN float clampf(float v, float lo, float hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static float minf(float a, float b) { return (a < b) ? a : b; }
+static float maxf(float a, float b) { return (a > b) ? a : b; }
+static int   maxi(int a, int b) { return (a > b) ? a : b; }
+
+/* 两个颜色按比例混合 */
+static unsigned mix_col(unsigned a, unsigned b, float t)
+{
+    float ar = (float)((a >> 16) & 0xFF), ag = (float)((a >> 8) & 0xFF), ab = (float)(a & 0xFF);
+    float br = (float)((b >> 16) & 0xFF), bg = (float)((b >> 8) & 0xFF), bb = (float)(b & 0xFF);
+    return RGB32((unsigned)(ar + (br - ar) * t),
+                 (unsigned)(ag + (bg - ag) * t),
+                 (unsigned)(ab + (bb - ab) * t));
+}
+
+static float lerpf(float a, float b, float t) { return a + (b - a) * t; }
+
+static float randf(void) { return (float)rand() / (float)RAND_MAX; }
+static float randf_range(float lo, float hi) { return lo + (hi - lo) * randf(); }
+
+static float lenf(float x, float y) { return sqrtf(x * x + y * y); }
+
+/* 角度插值：走最短的那一边，避免从 179 度转到 -179 度时绕一大圈 */
+static float angle_lerp(float a, float b, float t)
+{
+    float d = b - a;
+    while (d >  PI_F) d -= 2.0f * PI_F;
+    while (d < -PI_F) d += 2.0f * PI_F;
+    return a + d * clampf(t, 0.0f, 1.0f);
+}
+
+/* 地图装饰用的确定性随机（每次进同一张图，草和树都在老地方） */
+static unsigned g_rng;
+
+static unsigned rng_next(void)
+{
+    g_rng = g_rng * 1664525u + 1013904223u;
+    return g_rng >> 8;
+}
+
+static float rng_f(float lo, float hi)
+{
+    return lo + (hi - lo) * (float)(rng_next() & 0xFFFF) / 65535.0f;
+}
+
+/* =========================== 2. 平台层：窗口 ============================= */
+
+static HWND      g_hwnd;
+static HDC       g_memDC;
+static HBITMAP   g_bitmap;
+static unsigned *g_fb;
+static int       g_running = 1;
+static HFONT     g_fontSmall;
+static HFONT     g_fontBig;
+static HFONT     g_fontTiny;
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_DESTROY:
+        g_running = 0;
+        PostQuitMessage(0);
+        return 0;
+    case WM_CLOSE:
+        g_running = 0;
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (g_memDC) BitBlt(dc, 0, 0, WIN_W, WIN_H, g_memDC, 0, 0, SRCCOPY);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    default:
+        break;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static HFONT make_font(int size)
+{
+    return CreateFontA(size, 0, 0, 0, FW_BOLD, 0, 0, 0, ANSI_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                       ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_MODERN,
+                       "Consolas");
+}
+
+static int render_init(HWND hwnd)
+{
+    HDC screen = GetDC(hwnd);
+    BITMAPINFO bi;
+    void *bits = NULL;
+
+    if (!screen) return 0;
+    g_memDC = CreateCompatibleDC(screen);
+    if (!g_memDC) { ReleaseDC(hwnd, screen); return 0; }
+
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = WIN_W;
+    bi.bmiHeader.biHeight      = -WIN_H;
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    g_bitmap = CreateDIBSection(g_memDC, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!g_bitmap || !bits) { ReleaseDC(hwnd, screen); return 0; }
+
+    SelectObject(g_memDC, g_bitmap);
+    g_fb = (unsigned *)bits;
+
+    g_fontSmall = make_font(16);
+    g_fontBig   = make_font(28);
+    g_fontTiny  = make_font(12);
+
+    SetBkMode(g_memDC, TRANSPARENT);
+    ReleaseDC(hwnd, screen);
+    return 1;
+}
+
+static void render_shutdown(void)
+{
+    if (g_fontSmall) DeleteObject(g_fontSmall);
+    if (g_fontBig)   DeleteObject(g_fontBig);
+    if (g_fontTiny)  DeleteObject(g_fontTiny);
+    if (g_bitmap)    DeleteObject(g_bitmap);
+    if (g_memDC)     DeleteDC(g_memDC);
+    g_fontSmall = g_fontBig = g_fontTiny = NULL;
+    g_bitmap = NULL;
+    g_memDC  = NULL;
+    g_fb     = NULL;
+}
+
+static UNUSED_FN void present(void)
+{
+    HDC dc;
+    if (!g_memDC) return;
+    dc = GetDC(g_hwnd);
+    if (!dc) return;
+    BitBlt(dc, 0, 0, WIN_W, WIN_H, g_memDC, 0, 0, SRCCOPY);
+    ReleaseDC(g_hwnd, dc);
+}
+
+/* =========================== 3. 平台层：输入 ============================= */
+
+static unsigned char g_key[256];
+static unsigned char g_keyPrev[256];
+static int g_mouseX, g_mouseY;
+static int g_mouseDown, g_mousePrev;
+
+static UNUSED_FN void input_poll(void)
+{
+    int k;
+    POINT p;
+    memcpy(g_keyPrev, g_key, sizeof(g_key));
+    for (k = 0; k < 256; k++)
+        g_key[k] = (unsigned char)((GetAsyncKeyState(k) & 0x8000) ? 1 : 0);
+
+    if (GetCursorPos(&p) && g_hwnd) {
+        ScreenToClient(g_hwnd, &p);
+        g_mouseX = p.x;
+        g_mouseY = p.y;
+    }
+
+    g_mousePrev = g_mouseDown;
+    g_mouseDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : 0;
+}
+
+static int key_down(int vk)
+{
+    if (vk < 0 || vk > 255) return 0;
+    return g_key[vk] != 0;
+}
+
+static int key_pressed(int vk)
+{
+    if (vk < 0 || vk > 255) return 0;
+    return g_key[vk] && !g_keyPrev[vk];
+}
+
+static int mouse_pressed(void) { return g_mouseDown && !g_mousePrev; }
+
+/* =========================== 4. 平台层：计时 ============================= */
+
+static double g_qpcFreqInv;
+
+static UNUSED_FN double now_sec(void)
+{
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * g_qpcFreqInv;
+}
+
+/* =========================== 5. 渲染层：图元 ============================= */
+
+/* 摄像机：世界坐标减去它，就是屏幕坐标 */
+static float g_camX, g_camY;
+static float g_time;                 /* 游戏内累计时间，驱动水波/树摆 */
+
+#define TO_SX(wx)  ((float)((wx) - g_camX))
+#define TO_SY(wy)  ((float)((wy) - g_camY))
+
+static inline void px(int x, int y, unsigned c)
+{
+    if ((unsigned)x < (unsigned)WIN_W && (unsigned)y < (unsigned)WIN_H)
+        g_fb[y * WIN_W + x] = c;
+}
+
+static void clear(unsigned c)
+{
+    int n = WIN_W * WIN_H;
+    int i;
+    for (i = 0; i < n; i++) g_fb[i] = c;
+}
+
+static void fill_rect(int x, int y, int w, int h, unsigned c)
+{
+    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+    int iy, ix;
+    if (w <= 0 || h <= 0) return;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > WIN_W) x1 = WIN_W;
+    if (y1 > WIN_H) y1 = WIN_H;
+    for (iy = y0; iy < y1; iy++) {
+        unsigned *row = g_fb + iy * WIN_W;
+        for (ix = x0; ix < x1; ix++) row[ix] = c;
+    }
+}
+
+static void rect_outline(int x, int y, int w, int h, unsigned c)
+{
+    fill_rect(x, y, w, 1, c);
+    fill_rect(x, y + h - 1, w, 1, c);
+    fill_rect(x, y, 1, h, c);
+    fill_rect(x + w - 1, y, 1, h, c);
+}
+
+static void line(int x0, int y0, int x1, int y1, unsigned c)
+{
+    int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        px(x0, y0, c);
+        if (x0 == x1 && y0 == y1) break;
+        {
+            int e2 = err << 1;
+            if (e2 >= dy) { err += dy; x0 += sx; }
+            if (e2 <= dx) { err += dx; y0 += sy; }
+        }
+    }
+}
+
+static void line_f(float x0, float y0, float x1, float y1, unsigned c)
+{
+    line((int)(x0 + 0.5f), (int)(y0 + 0.5f), (int)(x1 + 0.5f), (int)(y1 + 0.5f), c);
+}
+
+/* 屏幕坐标下的实心椭圆 */
+static void fill_ellipse(float cx, float cy, float rx, float ry, unsigned c)
+{
+    int y0, y1, y;
+    if (rx <= 0.0f || ry <= 0.0f) return;
+    y0 = (int)(cy - ry);
+    y1 = (int)(cy + ry) + 1;
+    if (y0 < 0) y0 = 0;
+    if (y1 > WIN_H) y1 = WIN_H;
+    for (y = y0; y < y1; y++) {
+        float dy = ((float)y + 0.5f - cy) / ry;
+        float d = 1.0f - dy * dy;
+        if (d <= 0.0f) continue;
+        {
+            float dx = rx * sqrtf(d);
+            int xa = (int)(cx - dx), xb = (int)(cx + dx), x;
+            if (xb < 0 || xa >= WIN_W) continue;
+            if (xa < 0) xa = 0;
+            if (xb > WIN_W - 1) xb = WIN_W - 1;
+            for (x = xa; x <= xb; x++) g_fb[y * WIN_W + x] = c;
+        }
+    }
+}
+
+static void fill_circle(float cx, float cy, float r, unsigned c)
+{
+    fill_ellipse(cx, cy, r, r, c);
+}
+
+/* 半透明混合 */
+static void blend_px(int x, int y, unsigned c, float a)
+{
+    unsigned d, dr, dg, db, sr, sg, sb;
+    if ((unsigned)x >= (unsigned)WIN_W || (unsigned)y >= (unsigned)WIN_H) return;
+    if (a <= 0.0f) return;
+    if (a >= 1.0f) { px(x, y, c); return; }
+    d  = g_fb[y * WIN_W + x];
+    dr = (d >> 16) & 0xFF; dg = (d >> 8) & 0xFF; db = d & 0xFF;
+    sr = (c >> 16) & 0xFF; sg = (c >> 8) & 0xFF; sb = c & 0xFF;
+    px(x, y, RGB32((unsigned)lerpf((float)dr, (float)sr, a),
+                   (unsigned)lerpf((float)dg, (float)sg, a),
+                   (unsigned)lerpf((float)db, (float)sb, a)));
+}
+
+static void fill_ellipse_blend(float cx, float cy, float rx, float ry, unsigned c, float a)
+{
+    int y0, y1, y;
+    if (rx <= 0.0f || ry <= 0.0f || a <= 0.0f) return;
+    y0 = (int)(cy - ry);
+    y1 = (int)(cy + ry) + 1;
+    if (y0 < 0) y0 = 0;
+    if (y1 > WIN_H) y1 = WIN_H;
+    for (y = y0; y < y1; y++) {
+        float dy = ((float)y + 0.5f - cy) / ry;
+        float d = 1.0f - dy * dy;
+        if (d <= 0.0f) continue;
+        {
+            float dx = rx * sqrtf(d);
+            int xa = (int)(cx - dx), xb = (int)(cx + dx), x;
+            for (x = xa; x <= xb; x++) blend_px(x, y, c, a);
+        }
+    }
+}
+
+/* 任意多边形填充（扫描线 + 奇偶规则），最多 16 个顶点，屏幕坐标 */
+static void poly_fill(const float *xs, const float *ys, int n, unsigned c)
+{
+    float ix[16];
+    float ymin, ymax;
+    int i, y, y0, y1;
+
+    if (n < 3 || n > 16) return;
+
+    ymin = ymax = ys[0];
+    for (i = 1; i < n; i++) {
+        if (ys[i] < ymin) ymin = ys[i];
+        if (ys[i] > ymax) ymax = ys[i];
+    }
+    y0 = (int)ceilf(ymin);
+    y1 = (int)floorf(ymax);
+    if (y0 < 0) y0 = 0;
+    if (y1 > WIN_H - 1) y1 = WIN_H - 1;
+
+    for (y = y0; y <= y1; y++) {
+        float sy = (float)y + 0.5f;
+        int m = 0, a, b;
+        for (i = 0; i < n; i++) {
+            int j = (i + 1) % n;
+            float ya = ys[i], yb = ys[j];
+            if ((ya <= sy && yb > sy) || (yb <= sy && ya > sy)) {
+                float t = (sy - ya) / (yb - ya);
+                if (m < 16) ix[m++] = xs[i] + (xs[j] - xs[i]) * t;
+            }
+        }
+        for (a = 1; a < m; a++) {
+            float v = ix[a];
+            b = a - 1;
+            while (b >= 0 && ix[b] > v) { ix[b + 1] = ix[b]; b--; }
+            ix[b + 1] = v;
+        }
+        for (a = 0; a + 1 < m; a += 2) {
+            int xa = (int)ceilf(ix[a] - 0.5f);
+            int xb = (int)floorf(ix[a + 1] - 0.5f);
+            if (xb < 0 || xa >= WIN_W) continue;
+            if (xa < 0) xa = 0;
+            if (xb > WIN_W - 1) xb = WIN_W - 1;
+            for (b = xa; b <= xb; b++) g_fb[y * WIN_W + b] = c;
+        }
+    }
+}
+
+
+/* 屏幕坐标下的粗线（坦克这种已经在屏幕空间算好的图形用它，别再用 wline，
+ * 否则会再减一次摄像机偏移，整根炮管被画到屏幕外面去……这个坑踩过一次） */
+static void sline(float x0, float y0, float x1, float y1, float w, unsigned c)
+{
+    float dx = x1 - x0, dy = y1 - y0;
+    float len = lenf(dx, dy);
+    float nx, ny;
+    float pxs[4], pys[4];
+
+    if (len < 0.0001f) { fill_circle(x0, y0, w * 0.5f, c); return; }
+    nx = -dy / len * (w * 0.5f);
+    ny =  dx / len * (w * 0.5f);
+
+    pxs[0] = x0 + nx; pys[0] = y0 + ny;
+    pxs[1] = x1 + nx; pys[1] = y1 + ny;
+    pxs[2] = x1 - nx; pys[2] = y1 - ny;
+    pxs[3] = x0 - nx; pys[3] = y0 - ny;
+    poly_fill(pxs, pys, 4, c);
+}
+
+/* 文字：走 GDI 画进同一块 DIB */
+static void draw_text(int x, int y, const char *s, unsigned c, int big)
+{
+    if (!g_memDC) return;
+    SelectObject(g_memDC, big ? g_fontBig : (big < 0 ? g_fontTiny : g_fontSmall));
+    SetTextColor(g_memDC, RGB((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF));
+    TextOutA(g_memDC, x, y, s, (int)strlen(s));
+}
+
+/* =========================== 6. 实体系统 ================================= */
+
+typedef struct Entity Entity;
+typedef void (*UpdateFn)(Entity *e, float dt);
+
+enum { T_NONE = 0, T_PLAYER, T_BULLET, T_TANK };
+
+/* ---- 模块化损伤：每辆坦克有 5 个独立模块 ---- */
+enum {
+    MOD_ENGINE = 0,   /* 发动机：坏了 → 速度掉到 45% */
+    MOD_TRACKS,       /* 履带：   坏了 → 速度掉到 40% */
+    MOD_GUN,          /* 火炮：   坏了 → 打不出炮弹 */
+    MOD_TURRET,       /* 炮塔座圈：坏了 → 炮塔转得极慢 */
+    MOD_AMMO,         /* 弹药架： 耐久归零 → 殉爆，整辆车直接炸掉 */
+    MOD_COUNT
+};
+
+#define MOD_REPAIR_TIME  7.0f      /* 非弹药架模块被打坏后，野地抢修时间（秒） */
+#define MOD_DMG_FACTOR   1.6f      /* 一发炮弹打模块的耐久 = 对车体伤害 × 1.6 */
+#define MAX_ENEMIES      2         /* 场上同时最多 2 辆敌方坦克，打死一辆才补一辆 */
+
+struct Entity {
+    int       active;
+    int       type;
+    float     x, y;
+    float     vx, vy;
+    float     r;
+    float     life;
+    float     cooldown;
+    int       hp;
+    int       maxHp;
+    unsigned  color;
+    UpdateFn  update;
+
+    int       team;          /* 0 = 玩家，1 = 敌方 */
+    int       spec;          /* 坦克型号 0..3 */
+    float     damage;
+    float     hurt;
+    float     aim;           /* 炮塔朝向 */
+    float     heading;       /* 车体朝向 */
+    float     strafe;
+    float     muzzle;        /* 炮口火光剩余时间 */
+    float     smokeAcc;      /* 冒烟累计器 */
+    float     dustAcc;       /* 扬尘累计器 */
+    float     blockT;        /* 被墙挡住的剩余"沿墙滑"时间 */
+
+    /* ---- 模块化损伤 ---- */
+    float     modHp[MOD_COUNT];      /* 每个模块的剩余耐久 */
+    float     modMax[MOD_COUNT];     /* 每个模块的最大耐久 */
+    float     modHurt[MOD_COUNT];    /* 该模块刚挨打的闪白计时 */
+    float     repairT[MOD_COUNT];    /* 损坏后的抢修倒计时 */
+    float     noticeT;               /* 头顶提示文字剩余时间 */
+    char      notice[32];            /* 头顶提示文字（模块受损/殉爆/抢修） */
+    unsigned  noticeCol;
+};
+
+static Entity g_ent[MAX_ENTITIES];
+static int    g_entCount;
+
+static void ents_clear(void)
+{
+    memset(g_ent, 0, sizeof(g_ent));
+    g_entCount = 0;
+}
+
+static Entity *spawn(int type)
+{
+    int i;
+    for (i = 0; i < MAX_ENTITIES; i++) {
+        if (!g_ent[i].active) {
+            Entity *e = &g_ent[i];
+            memset(e, 0, sizeof(*e));
+            e->active = 1;
+            e->type   = type;
+            e->life   = 1e9f;
+            g_entCount++;
+            return e;
+        }
+    }
+    return NULL;
+}
+
+static void kill(Entity *e)
+{
+    if (e && e->active) {
+        e->active = 0;
+        g_entCount--;
+    }
+}
+
+/* =========================== 7. 粒子系统 ================================= */
+
+typedef struct {
+    int      active;
+    float    x, y, vx, vy;
+    float    life, maxLife;
+    float    size;
+    float    gravity;
+    unsigned color;
+} Particle;
+
+static Particle g_par[MAX_PARTICLES];
+
+static void par_clear(void) { memset(g_par, 0, sizeof(g_par)); }
+
+static void par_spawn_g(float x, float y, float vx, float vy,
+                        float life, float size, unsigned color, float gravity)
+{
+    int i;
+    for (i = 0; i < MAX_PARTICLES; i++) {
+        if (!g_par[i].active) {
+            Particle *p = &g_par[i];
+            p->active  = 1;
+            p->x = x; p->y = y;
+            p->vx = vx; p->vy = vy;
+            p->life = p->maxLife = life;
+            p->size = size;
+            p->gravity = gravity;
+            p->color = color;
+            return;
+        }
+    }
+}
+
+static void par_spawn(float x, float y, float vx, float vy,
+                      float life, float size, unsigned color)
+{
+    par_spawn_g(x, y, vx, vy, life, size, color, 260.0f);
+}
+
+static void burst(float x, float y, int n, unsigned color, float speed)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        float a = randf_range(0.0f, 2.0f * PI_F);
+        float s = randf_range(speed * 0.25f, speed);
+        par_spawn(x, y, cosf(a) * s, sinf(a) * s,
+                  randf_range(0.25f, 0.8f), randf_range(1.5f, 3.6f), color);
+    }
+}
+
+static void par_update(float dt)
+{
+    int i;
+    for (i = 0; i < MAX_PARTICLES; i++) {
+        Particle *p = &g_par[i];
+        if (!p->active) continue;
+        p->life -= dt;
+        if (p->life <= 0.0f) { p->active = 0; continue; }
+        p->vy += p->gravity * dt;
+        p->vx *= (1.0f - 1.6f * dt);
+        p->vy *= (1.0f - 1.6f * dt);
+        p->x  += p->vx * dt;
+        p->y  += p->vy * dt;
+    }
+}
+
+/* =========================== 8. 地图数据 ================================= */
+
+enum { K_BUILDING = 0, K_TREE, K_ROCK, K_WATER, K_SANDBAG };
+
+typedef struct { float x, y, w, h; int kind; } Wall;
+typedef struct { float x, y, w, h; } RectF;
+typedef struct { float x, y, r; unsigned col; } Patch;
+
+typedef struct {
+    const char *name;
+    float       worldW, worldH;
+    unsigned    floorCol;
+    unsigned    wallFill, wallEdge;
+    unsigned    roadCol, roadLine;
+    unsigned    waterCol;
+    float       spawnX, spawnY;
+    int         treeCount;          /* 程序生成的树的数量 */
+    int         rockCount;
+    int         wallCount;
+    Wall        walls[MAX_WALLS];
+    int         roadCount;
+    RectF       roads[12];
+    int         waterCount;
+    RectF       waters[4];
+    int         patchCount;
+    Patch       patches[36];
+    float       spawnMaxX;      /* 敌人只在这条竖线左侧刷（0 = 不限制），地图3用它避免隔着河出生 */
+} Level;
+
+/* ---- 地图 1：旷野（草地 + 土路 + 零星石头） ---- */
+static const Level g_levels[] = {
+{
+    "OPEN FIELD", 2600.0f, 1800.0f,
+    RGB32(29, 46, 30), RGB32(96, 78, 52), RGB32(140, 118, 84),
+    RGB32(72, 64, 46), RGB32(158, 146, 108),
+    RGB32(34, 62, 92),
+    1300.0f, 900.0f, 46, 10,
+    8,
+    {
+        {  320.0f,  260.0f, 180.0f, 120.0f, K_BUILDING },
+        { 1900.0f,  300.0f, 220.0f, 120.0f, K_BUILDING },
+        {  760.0f,  980.0f, 200.0f, 130.0f, K_BUILDING },
+        { 2140.0f, 1180.0f, 180.0f, 160.0f, K_BUILDING },
+        { 1180.0f,  420.0f,  90.0f, 260.0f, K_BUILDING },
+        {  430.0f, 1380.0f, 240.0f, 110.0f, K_BUILDING },
+        { 1620.0f, 1500.0f, 200.0f, 120.0f, K_BUILDING },
+        {  980.0f,  760.0f,  70.0f,  70.0f, K_SANDBAG },
+    },
+    5,
+    {
+        {    0.0f,  860.0f, 2600.0f, 96.0f },
+        { 1240.0f,    0.0f,  110.0f, 1800.0f },
+        {  300.0f,  120.0f,   90.0f, 700.0f },
+        { 2000.0f,  900.0f,  90.0f, 800.0f },
+        {  700.0f, 1600.0f, 1200.0f, 80.0f },
+    },
+    1,
+    { { 1780.0f, 620.0f, 420.0f, 250.0f } },
+    14,
+    {
+        {  520.0f,  560.0f, 150.0f, RGB32(38, 58, 36) },
+        {  940.0f, 1240.0f, 180.0f, RGB32(38, 58, 36) },
+        { 1560.0f,  680.0f, 200.0f, RGB32(36, 56, 34) },
+        { 2100.0f,  520.0f, 160.0f, RGB32(44, 60, 34) },
+        {  300.0f, 1080.0f, 140.0f, RGB32(44, 60, 34) },
+        { 1180.0f, 1520.0f, 170.0f, RGB32(38, 58, 36) },
+        { 1860.0f, 1420.0f, 190.0f, RGB32(36, 56, 34) },
+        {  660.0f,  260.0f, 130.0f, RGB32(50, 66, 38) },
+        { 2300.0f, 1000.0f, 150.0f, RGB32(50, 66, 38) },
+        {  120.0f,  420.0f, 120.0f, RGB32(48, 62, 36) },
+        {  880.0f, 1720.0f, 160.0f, RGB32(48, 62, 36) },
+        { 1460.0f, 1000.0f, 140.0f, RGB32(34, 52, 32) },
+        { 2340.0f,  240.0f, 130.0f, RGB32(34, 52, 32) },
+        {  400.0f,  760.0f, 110.0f, RGB32(56, 68, 40) },
+    },
+    0.0f
+},
+/* ---- 地图 2：城市（沥青路 + 成片楼） ---- */
+{
+    "URBAN", 2600.0f, 1800.0f,
+    RGB32(42, 44, 50), RGB32(70, 74, 86), RGB32(120, 126, 142),
+    RGB32(34, 35, 40), RGB32(150, 152, 160),
+    RGB32(30, 48, 70),
+    200.0f, 200.0f, 4, 2,
+    26,
+    {
+        /* 第一排街区 */
+        {  120.0f,  120.0f, 260.0f, 150.0f, K_BUILDING },
+        {  470.0f,  120.0f, 200.0f, 150.0f, K_BUILDING },
+        {  760.0f,  120.0f, 260.0f, 150.0f, K_BUILDING },
+        { 1120.0f,  120.0f, 180.0f, 150.0f, K_BUILDING },
+        { 1420.0f,  120.0f, 260.0f, 150.0f, K_BUILDING },
+        { 1780.0f,  120.0f, 200.0f, 150.0f, K_BUILDING },
+        { 2080.0f,  120.0f, 320.0f, 150.0f, K_BUILDING },
+        /* 第二排 */
+        {  120.0f,  470.0f, 200.0f, 200.0f, K_BUILDING },
+        {  400.0f,  470.0f, 160.0f, 130.0f, K_BUILDING },
+        {  700.0f,  500.0f, 220.0f, 180.0f, K_BUILDING },
+        { 1060.0f,  440.0f, 180.0f, 240.0f, K_BUILDING },
+        { 1360.0f,  500.0f, 200.0f, 160.0f, K_BUILDING },
+        { 1700.0f,  460.0f, 170.0f, 210.0f, K_BUILDING },
+        { 1980.0f,  500.0f, 240.0f, 170.0f, K_BUILDING },
+        { 2320.0f,  460.0f, 160.0f, 220.0f, K_BUILDING },
+        /* 第三排 */
+        {  200.0f,  880.0f, 240.0f, 150.0f, K_BUILDING },
+        {  560.0f,  860.0f, 180.0f, 160.0f, K_BUILDING },
+        {  880.0f,  900.0f, 200.0f, 140.0f, K_BUILDING },
+        { 1220.0f,  860.0f, 200.0f, 170.0f, K_BUILDING },
+        { 1580.0f,  900.0f, 230.0f, 150.0f, K_BUILDING },
+        { 1960.0f,  860.0f, 190.0f, 170.0f, K_BUILDING },
+        { 2260.0f,  900.0f, 220.0f, 140.0f, K_BUILDING },
+        /* 第四排 */
+        {  300.0f, 1260.0f, 300.0f, 200.0f, K_BUILDING },
+        {  760.0f, 1280.0f, 220.0f, 180.0f, K_BUILDING },
+        { 1180.0f, 1240.0f, 260.0f, 220.0f, K_BUILDING },
+        { 1640.0f, 1280.0f, 200.0f, 180.0f, K_BUILDING },
+        { 2040.0f, 1240.0f, 320.0f, 220.0f, K_BUILDING },
+    },
+    4,
+    {
+        {    0.0f,  330.0f, 2600.0f, 110.0f },
+        {    0.0f,  730.0f, 2600.0f, 120.0f },
+        {    0.0f, 1130.0f, 2600.0f, 100.0f },
+        {    0.0f, 1560.0f, 2600.0f, 110.0f },
+    },
+    0, { { 0, 0, 0, 0 } },
+    10,
+    {
+        {  900.0f,  600.0f, 120.0f, RGB32(52, 54, 60) },
+        { 1600.0f, 1050.0f, 130.0f, RGB32(52, 54, 60) },
+        {  500.0f, 1120.0f, 110.0f, RGB32(50, 52, 58) },
+        { 2100.0f,  600.0f, 140.0f, RGB32(50, 52, 58) },
+        {  300.0f,  980.0f, 100.0f, RGB32(56, 58, 64) },
+        { 1300.0f, 1600.0f, 120.0f, RGB32(56, 58, 64) },
+        { 2300.0f, 1500.0f, 110.0f, RGB32(48, 50, 56) },
+        {  120.0f, 1680.0f, 120.0f, RGB32(48, 50, 56) },
+        { 1100.0f,  950.0f, 100.0f, RGB32(56, 58, 64) },
+        { 1850.0f, 1650.0f, 110.0f, RGB32(52, 54, 60) },
+    },
+    0.0f
+},
+/* ---- 地图 3：河谷（新增，密林 + 河 + 两座桥） ---- */
+{
+    "RIVER VALLEY", 2600.0f, 1800.0f,
+    RGB32(24, 40, 28), RGB32(84, 74, 56), RGB32(120, 108, 82),
+    RGB32(66, 60, 44), RGB32(140, 132, 104),
+    RGB32(38, 78, 108),
+    200.0f, 900.0f, 96, 14,
+    6,
+    {
+        /* 河两岸的村子 */
+        {  420.0f,  260.0f, 200.0f, 130.0f, K_BUILDING },
+        {  760.0f,  620.0f, 170.0f, 120.0f, K_BUILDING },
+        {  380.0f, 1220.0f, 220.0f, 140.0f, K_BUILDING },
+        { 1880.0f,  320.0f, 200.0f, 140.0f, K_BUILDING },
+        { 2080.0f,  900.0f, 180.0f, 130.0f, K_BUILDING },
+        { 1960.0f, 1380.0f, 220.0f, 150.0f, K_BUILDING },
+    },
+    2,
+    {
+        {    0.0f,  960.0f, 2600.0f,  90.0f },
+        {  640.0f,    0.0f,   96.0f, 1800.0f },
+    },
+    3,
+    {
+        /* 河：上下两段，中间留出两座桥的缺口 */
+        { 1300.0f,    0.0f, 240.0f, 700.0f },
+        { 1300.0f,  820.0f, 240.0f, 360.0f },
+        { 1300.0f, 1300.0f, 240.0f, 500.0f },
+    },
+    12,
+    {
+        {  220.0f,  520.0f, 150.0f, RGB32(30, 48, 32) },
+        {  600.0f,  900.0f, 160.0f, RGB32(30, 48, 32) },
+        {  980.0f, 1420.0f, 150.0f, RGB32(34, 52, 34) },
+        { 1700.0f,  600.0f, 170.0f, RGB32(30, 48, 32) },
+        { 2100.0f, 1160.0f, 160.0f, RGB32(34, 52, 34) },
+        { 1840.0f, 1520.0f, 180.0f, RGB32(30, 48, 32) },
+        {  760.0f, 1600.0f, 150.0f, RGB32(34, 52, 34) },
+        {  260.0f, 1560.0f, 140.0f, RGB32(30, 48, 32) },
+        { 2320.0f,  560.0f, 150.0f, RGB32(34, 52, 34) },
+        { 1180.0f,  300.0f, 140.0f, RGB32(34, 52, 34) },
+        { 1080.0f, 1180.0f, 130.0f, RGB32(30, 48, 32) },
+        { 2280.0f, 1660.0f, 150.0f, RGB32(30, 48, 32) },
+    },
+    1250.0f
+},
+};
+
+#define LEVEL_COUNT ((int)(sizeof(g_levels) / sizeof(g_levels[0])))
+
+static int          g_levelIdx;
+static const Level *g_level;
+
+/* 运行时的墙表 = 地图自带建筑 + 程序生成的树/石头 */
+static Wall g_wall[MAX_WALLS];
+static int  g_wallCount;
+
+/* 草簇（纯装饰，不挡路） */
+typedef struct { float x, y, h; float phase; unsigned col; } Tuft;
+static Tuft g_tuft[MAX_TUFT];
+static int  g_tuftCount;
+
+static Entity *g_player;
+
+/* ---------- 8.1 圆的碰撞 ---------- */
+
+static int circle_vs_wall(float x, float y, float r, const Wall *w)
+{
+    float cx = clampf(x, w->x, w->x + w->w);
+    float cy = clampf(y, w->y, w->y + w->h);
+    float dx = x - cx, dy = y - cy;
+    return (dx * dx + dy * dy) < r * r;
+}
+
+static int circles_hit(const Entity *a, const Entity *b)
+{
+    float dx = b->x - a->x, dy = b->y - a->y;
+    float rr = a->r + b->r;
+    return (dx * dx + dy * dy) < (rr * rr);
+}
+
+static int point_in_wall(float x, float y)
+{
+    int i;
+    for (i = 0; i < g_wallCount; i++) {
+        const Wall *w = &g_wall[i];
+        if (x >= w->x && x <= w->x + w->w && y >= w->y && y <= w->y + w->h) return 1;
+    }
+    return 0;
+}
+
+/* 返回撞到的墙的类型，撞不到返回 -1（子弹用来区分是溅水花还是打火星） */
+static int wall_kind_at(float x, float y)
+{
+    int i;
+    for (i = 0; i < g_wallCount; i++) {
+        const Wall *w = &g_wall[i];
+        if (x >= w->x && x <= w->x + w->w && y >= w->y && y <= w->y + w->h) return w->kind;
+    }
+    return -1;
+}
+
+/* 把卡进墙里的圆推出来 */
+static void resolve_walls(Entity *e)
+{
+    int i;
+    for (i = 0; i < g_wallCount; i++) {
+        const Wall *w = &g_wall[i];
+        float cx, cy, dx, dy, d2;
+        if (!circle_vs_wall(e->x, e->y, e->r, w)) continue;
+
+        cx = clampf(e->x, w->x, w->x + w->w);
+        cy = clampf(e->y, w->y, w->y + w->h);
+        dx = e->x - cx;
+        dy = e->y - cy;
+        d2 = dx * dx + dy * dy;
+
+        if (d2 > 0.0001f) {
+            float d = sqrtf(d2);
+            float push = e->r - d;
+            e->x += dx / d * push;
+            e->y += dy / d * push;
+            if (fabsf(dx) > fabsf(dy)) e->vx = 0.0f;
+            else                         e->vy = 0.0f;
+        } else {
+            float dl = e->x - w->x, dr = (w->x + w->w) - e->x;
+            float dt = e->y - w->y, db = (w->y + w->h) - e->y;
+            float m = dl;
+            int side = 0;
+            if (dr < m) { m = dr; side = 1; }
+            if (dt < m) { m = dt; side = 2; }
+            if (db < m) { m = db; side = 3; }
+            if (side == 0)      { e->x = w->x - e->r;        e->vx = 0.0f; }
+            else if (side == 1) { e->x = w->x + w->w + e->r; e->vx = 0.0f; }
+            else if (side == 2) { e->y = w->y - e->r;        e->vy = 0.0f; }
+            else                { e->y = w->y + w->h + e->r; e->vy = 0.0f; }
+        }
+    }
+}
+
+/* 两点之间有没有被墙挡着 */
+static int los_clear(float x0, float y0, float x1, float y1)
+{
+    float dx = x1 - x0, dy = y1 - y0;
+    float len = lenf(dx, dy);
+    int steps, i;
+    steps = (int)(len / 16.0f) + 1;
+    if (steps > 160) steps = 160;
+    for (i = 1; i < steps; i++) {
+        float t = (float)i / (float)steps;
+        int kind;
+        if (!point_in_wall(x0 + dx * t, y0 + dy * t)) continue;
+        kind = wall_kind_at(x0 + dx * t, y0 + dy * t);
+        if (kind == K_TREE || kind == K_SANDBAG) continue;   /* 树丛和沙袋挡不住视线 */
+        return 0;
+    }
+    return 1;
+}
+
+/* 这个位置放得下一辆半径 r 的车吗 */
+static int spot_free(float x, float y, float r)
+{
+    int i;
+    if (!g_level) return 1;
+    if (x - r < 20.0f || x + r > g_level->worldW - 20.0f) return 0;
+    if (y - r < 20.0f || y + r > g_level->worldH - 20.0f) return 0;
+    for (i = 0; i < g_wallCount; i++) {
+        const Wall *w = &g_wall[i];
+        if (w->kind == K_TREE) continue;                     /* 树丛可以穿，别浪费搜索次数 */
+        if (circle_vs_wall(x, y, r + 8.0f, w)) return 0;
+    }
+    for (i = 0; i < MAX_ENTITIES; i++) {
+        const Entity *o = &g_ent[i];
+        if (!o->active) continue;
+        if (lenf(o->x - x, o->y - y) < r + o->r + 40.0f) return 0;
+    }
+    return 1;
+}
+
+/* 随机找空位：不压墙、不压车、离玩家足够远 */
+static void find_spot(float *px, float *py, float r, float minFromPlayer)
+{
+    int i;
+    float maxX = (g_level->spawnMaxX > 0.0f) ? g_level->spawnMaxX : (g_level->worldW - 60.0f);
+
+    for (i = 0; i < 500; i++) {
+        float x = randf_range(60.0f, maxX);
+        float y = randf_range(60.0f, g_level->worldH - 60.0f);
+        float d;
+        if (!spot_free(x, y, r)) continue;
+        if (g_player && g_player->active) {
+            d = lenf(x - g_player->x, y - g_player->y);
+            if (d < minFromPlayer) continue;      /* 别贴脸出生 */
+            if (d > 1500.0f) continue;            /* 也别老远出生，跑半天才遇敌 */
+        }
+        *px = x;
+        *py = y;
+        return;
+    }
+    {
+        int gx, gy;
+        for (gy = 80; gy < (int)g_level->worldH - 80; gy += 60) {
+            for (gx = 80; gx < (int)maxX; gx += 60) {
+                if (!spot_free((float)gx, (float)gy, r)) continue;
+                *px = (float)gx;
+                *py = (float)gy;
+                return;
+            }
+        }
+    }
+    *px = g_level->spawnX + 200.0f;
+    *py = g_level->spawnY;
+}
+
+/* ---------- 8.2 地图构建（建筑 + 程序生成的树/石头 + 草簇） ---------- */
+
+static void build_world(void)
+{
+    int i;
+    g_wallCount = 0;
+    g_tuftCount = 0;
+
+    for (i = 0; i < g_level->wallCount && g_wallCount < MAX_WALLS; i++)
+        g_wall[g_wallCount++] = g_level->walls[i];
+
+    /* 河也算墙：坦克过不去（靠桥），子弹打上去溅水花 */
+    for (i = 0; i < g_level->waterCount && g_wallCount < MAX_WALLS; i++) {
+        g_wall[g_wallCount].x    = g_level->waters[i].x;
+        g_wall[g_wallCount].y    = g_level->waters[i].y;
+        g_wall[g_wallCount].w    = g_level->waters[i].w;
+        g_wall[g_wallCount].h    = g_level->waters[i].h;
+        g_wall[g_wallCount].kind = K_WATER;
+        g_wallCount++;
+    }
+
+    /* 树：小方块做碰撞（树干），画的时候画一大团树冠 */
+    for (i = 0; i < g_level->treeCount && g_wallCount < MAX_WALLS; i++) {
+        float x = rng_f(70.0f, g_level->worldW - 70.0f);
+        float y = rng_f(70.0f, g_level->worldH - 70.0f);
+        int k, bad = 0;
+        if (lenf(x - g_level->spawnX, y - g_level->spawnY) < 260.0f) continue;
+        for (k = 0; k < g_wallCount; k++) {
+            if (circle_vs_wall(x, y, 46.0f, &g_wall[k])) { bad = 1; break; }
+        }
+        if (bad) continue;
+        g_wall[g_wallCount].x = x - 9.0f;
+        g_wall[g_wallCount].y = y - 9.0f;
+        g_wall[g_wallCount].w = 18.0f;
+        g_wall[g_wallCount].h = 18.0f;
+        g_wall[g_wallCount].kind = K_TREE;
+        g_wallCount++;
+    }
+
+    /* 石头 */
+    for (i = 0; i < g_level->rockCount && g_wallCount < MAX_WALLS; i++) {
+        float x = rng_f(70.0f, g_level->worldW - 70.0f);
+        float y = rng_f(70.0f, g_level->worldH - 70.0f);
+        int k, bad = 0;
+        float rw = rng_f(26.0f, 52.0f), rh = rw * rng_f(0.7f, 1.1f);
+        if (lenf(x - g_level->spawnX, y - g_level->spawnY) < 200.0f) continue;
+        for (k = 0; k < g_wallCount; k++) {
+            if (circle_vs_wall(x, y, rw * 0.9f, &g_wall[k])) { bad = 1; break; }
+        }
+        if (bad) continue;
+        g_wall[g_wallCount].x = x - rw * 0.5f;
+        g_wall[g_wallCount].y = y - rh * 0.5f;
+        g_wall[g_wallCount].w = rw;
+        g_wall[g_wallCount].h = rh;
+        g_wall[g_wallCount].kind = K_ROCK;
+        g_wallCount++;
+    }
+
+    /* 草簇：纯装饰，铺满地图 */
+    for (i = 0; i < MAX_TUFT; i++) {
+        float x = rng_f(0.0f, g_level->worldW);
+        float y = rng_f(0.0f, g_level->worldH);
+        if (point_in_wall(x, y)) continue;
+        g_tuft[g_tuftCount].x = x;
+        g_tuft[g_tuftCount].y = y;
+        g_tuft[g_tuftCount].h = rng_f(2.5f, 5.5f);
+        g_tuft[g_tuftCount].phase = rng_f(0.0f, 6.28f);
+        g_tuft[g_tuftCount].col = (rng_next() & 1) ? RGB32(40, 68, 40) : RGB32(34, 58, 36);
+        g_tuftCount++;
+    }
+}
+
+/* =========================== 9. 游戏状态 ================================= */
+
+/* 四型坦克：外形尺寸、速度、装甲、射速、射程、威力全都不一样 */
+typedef struct {
+    const char *name;
+    float       hp;
+    float       radius;      /* 碰撞半径 */
+    float       speed;       /* 最高速度 */
+    float       keepDist;    /* AI 想保持的交战距离 */
+    float       range;       /* 开火距离 */
+    float       fireCd;      /* 开火冷却 */
+    float       bulletSpeed;
+    float       damage;
+    int         score;
+    unsigned    body;
+    unsigned    trim;
+} TankSpec;
+
+static const TankSpec g_specs[4] = {
+    /* 0 轻型 LIGHT：跑最快、皮最薄、炮小而快，喜欢贴上来绕圈 */
+    { "LIGHT",    75.0f, 21.0f, 255.0f, 190.0f, 380.0f, 1.1f, 470.0f,  7.0f,  60,
+      RGB32(128, 200, 96), RGB32(40, 84, 48) },
+    /* 1 中型 MEDIUM：什么都是中等，AI 主力 */
+    { "MEDIUM",  140.0f, 26.0f, 175.0f, 320.0f, 470.0f, 1.9f, 560.0f, 13.0f, 100,
+      RGB32(206, 158, 76), RGB32(110, 74, 28) },
+    /* 2 重型 HEAVY：慢得像推土机，装甲最厚，一炮很疼，直线平推 */
+    { "HEAVY",   260.0f, 34.0f, 100.0f, 250.0f, 440.0f, 3.1f, 500.0f, 25.0f, 170,
+      RGB32(158, 164, 180), RGB32(64, 70, 86) },
+    /* 3 狙击 SNIPER：血最少，射程最远，弹速极快，喜欢远远吊着打 */
+    { "SNIPER",   70.0f, 23.0f, 138.0f, 580.0f, 850.0f, 3.5f, 980.0f, 32.0f, 150,
+      RGB32(214, 96, 168), RGB32(96, 28, 74) },
+};
+
+/* 坦克外形尺寸（从 11.3 挪上来，模块命中判定也要用它） */
+typedef struct {
+    float hw;        /* 车体半宽 */
+    float hl;        /* 车体半长 */
+    float turret;    /* 炮塔半径 */
+    float barrel;    /* 炮管长度 */
+    float barW;      /* 炮管粗细 */
+    float trackW;    /* 履带宽度 */
+} TankShape;
+
+static const TankShape g_shape[4] = {
+    { 17.5f, 24.0f, 10.0f, 30.0f, 5.6f, 9.0f },   /* LIGHT：小巧敏捷 */
+    { 23.0f, 31.0f, 13.5f, 40.0f, 7.6f, 11.0f },   /* MEDIUM：标准 */
+    { 31.0f, 38.0f, 18.5f, 44.0f, 11.0f, 13.6f },  /* HEAVY：又宽又厚 */
+    { 19.0f, 32.0f, 11.0f, 64.0f, 5.2f, 8.4f },   /* SNIPER：一根长炮 */
+};
+
+/* 玩家可切换的 4 种载具：血/速度/单发伤害/装填/弹速 各不相同 */
+typedef struct {
+    float hp;
+    float speed;
+    float damage;
+    float fireCd;
+    float bulletSpeed;
+} PlayerSpec;
+
+static const PlayerSpec g_playerSpecs[4] = {
+    /* 0 轻型：血少，跑得飞快，速射小炮 */
+    { 110.0f, 255.0f,  10.0f, 0.45f,  760.0f },
+    /* 1 中型：均衡型，和 3.0 的玩家手感最接近（默认） */
+    { 200.0f, 190.0f,  20.0f, 0.35f,  900.0f },
+    /* 2 重型：血最厚，慢，单发很疼 */
+    { 340.0f, 110.0f,  38.0f, 0.90f,  720.0f },
+    /* 3 狙击：脆皮，弹速极快，一炮半条命 */
+    { 120.0f, 150.0f,  55.0f, 1.40f, 1200.0f },
+};
+
+#define PLAYER_SPEC     1
+
+static int     g_score;
+static int     g_kills;
+static int     g_hp;
+static int     g_playerMaxHp = 200;
+static int     g_state;          /* 0=游戏中 1=结束 */
+static float   g_aim;
+static float   g_flash;
+static float   g_shake;
+static float   g_shakeX, g_shakeY;
+static int     g_debug;
+static float   g_fps;
+static int     g_enemyMax;
+static int     g_spawnSeq;
+static char    g_playerNotice[48];   /* 玩家最近一条模块提示（显示在 HUD 上） */
+static float   g_playerNoticeT;
+static unsigned g_playerNoticeCol;
+
+static void reset_game(void);
+static void upd_bullet(Entity *e, float dt);
+static void upd_tank(Entity *e, float dt);
+static void player_switch_vehicle(int spec);
+
+/* ---------- 9.0 残骸 ---------- */
+
+typedef struct {
+    int   active;
+    float x, y;
+    float heading, aim;
+    int   spec;
+    float life;
+    float smokeAcc;
+} Wreck;
+
+static Wreck g_wreck[MAX_WRECKS];
+
+static void add_wreck(const Entity *e)
+{
+    int i, slot = -1;
+    for (i = 0; i < MAX_WRECKS; i++) {
+        if (!g_wreck[i].active) { slot = i; break; }
+    }
+    if (slot < 0) {
+        /* 满了就顶掉剩余时间最短的那一具 */
+        float best = 1e9f;
+        slot = 0;
+        for (i = 0; i < MAX_WRECKS; i++)
+            if (g_wreck[i].life < best) { best = g_wreck[i].life; slot = i; }
+    }
+    g_wreck[slot].active  = 1;
+    g_wreck[slot].x       = e->x;
+    g_wreck[slot].y       = e->y;
+    g_wreck[slot].heading = e->heading;
+    g_wreck[slot].aim     = e->aim;
+    g_wreck[slot].spec    = e->spec;
+    g_wreck[slot].life    = 26.0f;
+    g_wreck[slot].smokeAcc = 0.0f;
+}
+
+static void wreck_clear(void)
+{
+    memset(g_wreck, 0, sizeof(g_wreck));
+}
+
+/* ---------- 9.1 爆炸小工具 ---------- */
+
+static void explode(float x, float y, unsigned color, int n, float speed, float shake)
+{
+    burst(x, y, n, color, speed);
+    burst(x, y, n / 3, RGB32(255, 240, 200), speed * 1.4f);
+    burst(x, y, n / 2, RGB32(70, 66, 62), speed * 0.6f);
+    if (shake > g_shake) g_shake = shake;
+}
+
+/* ---------- 9.1b 模块化损伤系统 ---------- */
+
+static const char *g_modNames[MOD_COUNT] = { "ENGINE", "TRACKS", "GUN", "TURRET", "AMMO RACK" };
+
+static void destroy_tank_scored(Entity *t, int detonated);
+static void player_die(void);
+
+/* 按车型血量给 5 个模块分配耐久：车越重，模块越结实（弹药架最脆） */
+static void modules_init(Entity *e, float baseHp)
+{
+    int m;
+    float f[MOD_COUNT];
+    f[MOD_ENGINE] = 30.0f + baseHp * 0.18f;
+    f[MOD_TRACKS] = 34.0f + baseHp * 0.12f;
+    f[MOD_GUN]    = 26.0f + baseHp * 0.10f;
+    f[MOD_TURRET] = 30.0f + baseHp * 0.10f;
+    f[MOD_AMMO]   = 22.0f + baseHp * 0.08f;
+    for (m = 0; m < MOD_COUNT; m++) {
+        e->modMax[m]  = f[m];
+        e->modHp[m]   = f[m];
+        e->modHurt[m] = 0.0f;
+        e->repairT[m] = 0.0f;
+    }
+}
+
+static int mod_ok(const Entity *e, int m)
+{
+    return e->modHp[m] > 0.0f;
+}
+
+/* 发动机 / 履带损坏后的速度倍率 */
+static float tank_speed_mul(const Entity *e)
+{
+    float mul = 1.0f;
+    if (!mod_ok(e, MOD_ENGINE)) mul *= 0.45f;
+    if (!mod_ok(e, MOD_TRACKS)) mul *= 0.40f;
+    return mul;
+}
+
+static void module_notice(Entity *e, const char *txt, unsigned col)
+{
+    if (e->type == T_PLAYER) {
+        snprintf(g_playerNotice, sizeof(g_playerNotice), "%.47s", txt);
+        g_playerNoticeT = 2.0f;
+        g_playerNoticeCol = col;
+    } else {
+        snprintf(e->notice, sizeof(e->notice), "%.31s", txt);
+        e->noticeT = 1.6f;
+        e->noticeCol = col;
+    }
+}
+
+/* 根据炮弹落点判断打中了哪个模块：
+ *   车体两侧  → 履带
+ *   车尾      → 发动机 / 弹药架
+ *   炮塔一圈  → 火炮 / 炮塔座圈 / 弹药架
+ *   车体中前  → 炮塔座圈 / 火炮 / 弹药架 / 履带 */
+static int module_pick(const Entity *t, float hx, float hy)
+{
+    const TankShape *sh = &g_shape[t->spec];
+    float dx = hx - t->x, dy = hy - t->y;
+    float c = cosf(t->heading), s = sinf(t->heading);
+    float lx =  dx * c + dy * s;     /* 沿车体：正 = 车头，负 = 车尾 */
+    float ly = -dx * s + dy * c;     /* 横向 */
+    float r  = randf();
+
+    if (fabsf(ly) > sh->hw * 0.55f && fabsf(lx) < sh->hl * 0.80f)
+        return MOD_TRACKS;
+
+    if (lx < -sh->hl * 0.20f) {
+        if (r < 0.55f) return MOD_ENGINE;
+        if (r < 0.92f) return MOD_AMMO;
+        return MOD_TRACKS;
+    }
+
+    if (lenf(dx, dy) < sh->turret * 1.35f) {
+        if (r < 0.40f) return MOD_GUN;
+        if (r < 0.75f) return MOD_TURRET;
+        if (r < 0.90f) return MOD_AMMO;
+        return MOD_ENGINE;
+    }
+
+    if (r < 0.45f) return MOD_TURRET;
+    if (r < 0.75f) return MOD_GUN;
+    if (r < 0.90f) return MOD_AMMO;
+    return MOD_TRACKS;
+}
+
+static void module_break(Entity *t, int m)
+{
+    if (m == MOD_AMMO) {
+        /* 弹药架殉爆：大爆炸 + 直接击毁 */
+        module_notice(t, "AMMO RACK DETONATION!", RGB32(255, 150, 60));
+        explode(t->x, t->y, RGB32(255, 170, 70), 70, 640.0f, 15.0f);
+        explode(t->x, t->y, RGB32(255, 240, 200), 36, 500.0f, 10.0f);
+        if (t->type == T_PLAYER) {
+            g_hp = 0;
+            player_die();
+        } else {
+            destroy_tank_scored(t, 1);
+        }
+        return;
+    }
+    t->repairT[m] = MOD_REPAIR_TIME;
+    {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%s DESTROYED!", g_modNames[m]);
+        module_notice(t, buf, RGB32(255, 110, 90));
+    }
+    burst(t->x, t->y, 9, RGB32(255, 180, 90), 210.0f);
+}
+
+/* 一发炮弹打中 t：先按落点挑模块，再扣模块耐久，归零就触发损坏效果 */
+static void module_on_hit(Entity *t, float dmg, float hx, float hy)
+{
+    int m = module_pick(t, hx, hy);
+    float md = dmg * MOD_DMG_FACTOR;
+    int k;
+
+    /* 挑中的模块已经坏了：顺延到下一个还完好的模块，别让模块伤害白吃 */
+    if (t->modHp[m] <= 0.0f) {
+        int pick = -1;
+        for (k = 1; k < MOD_COUNT; k++) {
+            int mm = (m + k) % MOD_COUNT;
+            if (t->modHp[mm] > 0.0f) { pick = mm; break; }
+        }
+        if (pick < 0) return;        /* 五个模块全坏了，只吃车体伤害 */
+        m = pick;
+    }
+
+    t->modHurt[m] = 0.22f;
+    t->modHp[m] -= md;
+    if (t->modHp[m] <= 0.0f) {
+        t->modHp[m] = 0.0f;
+        module_break(t, m);
+    } else if (t->modHp[m] < t->modMax[m] * 0.5f) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%s HIT", g_modNames[m]);
+        module_notice(t, buf, RGB32(255, 214, 120));
+    }
+}
+
+/* 每帧维护模块：闪白计时、野地抢修、头顶提示计时 */
+static void modules_update(Entity *e, float dt)
+{
+    int m;
+    for (m = 0; m < MOD_COUNT; m++) {
+        if (e->modHurt[m] > 0.0f) e->modHurt[m] -= dt;
+        if (e->modMax[m] > 0.0f && e->modHp[m] <= 0.0f) {
+            e->repairT[m] -= dt;
+            if (e->repairT[m] <= 0.0f) {
+                char buf[32];
+                e->modHp[m] = e->modMax[m] * 0.5f;
+                e->modHurt[m] = 0.22f;
+                snprintf(buf, sizeof(buf), "%s REPAIRED", g_modNames[m]);
+                module_notice(e, buf, RGB32(130, 230, 150));
+            }
+        }
+    }
+    if (e->noticeT > 0.0f) e->noticeT -= dt;
+}
+
+/* ---------- 9.2 玩家 ---------- */
+
+static void upd_player(Entity *e, float dt)
+{
+    const PlayerSpec *ps = &g_playerSpecs[e->spec];
+    float ax = 0.0f, ay = 0.0f, l, spd;
+
+    if (e->hurt > 0.0f) e->hurt -= dt;
+    if (e->muzzle > 0.0f) e->muzzle -= dt;
+    modules_update(e, dt);
+
+    if (key_down('A') || key_down(VK_LEFT))  ax -= 1.0f;
+    if (key_down('D') || key_down(VK_RIGHT)) ax += 1.0f;
+    if (key_down('W') || key_down(VK_UP))    ay -= 1.0f;
+    if (key_down('S') || key_down(VK_DOWN))  ay += 1.0f;
+
+    l = lenf(ax, ay);
+    if (l > 0.0f) { ax /= l; ay /= l; }
+
+    /* 最高速度看当前载具；发动机 / 履带坏了会打折。
+     * 还是原来的算法：加速度 = 最高速度 × 9，阻尼 9 → 稳态速度 = 最高速度 */
+    spd = ps->speed * tank_speed_mul(e);
+    e->vx += ax * spd * 9.0f * dt;
+    e->vy += ay * spd * 9.0f * dt;
+
+    {
+        float damp = 1.0f - PLAYER_DAMP * dt;
+        if (damp < 0.0f) damp = 0.0f;
+        e->vx *= damp;
+        e->vy *= damp;
+    }
+
+    e->x += e->vx * dt;
+    e->y += e->vy * dt;
+
+    resolve_walls(e);
+    if (e->x - e->r < 0.0f)                { e->x = e->r;               e->vx = 0.0f; }
+    if (e->x + e->r > g_level->worldW)     { e->x = g_level->worldW - e->r; e->vx = 0.0f; }
+    if (e->y - e->r < 0.0f)                { e->y = e->r;               e->vy = 0.0f; }
+    if (e->y + e->r > g_level->worldH)     { e->y = g_level->worldH - e->r; e->vy = 0.0f; }
+
+    /* 车体朝向跟着速度走，静止时保持 */
+    spd = lenf(e->vx, e->vy);
+    if (spd > 30.0f)
+        e->heading = angle_lerp(e->heading, atan2f(e->vy, e->vx), clampf(dt * 8.0f, 0.0f, 1.0f));
+
+    /* 炮塔对着鼠标（转成世界坐标）：正常很跟手，炮塔座圈坏了就慢慢蹭 */
+    g_aim = atan2f(((float)g_mouseY + g_camY) - e->y,
+                   ((float)g_mouseX + g_camX) - e->x);
+    e->aim = angle_lerp(e->aim, g_aim,
+                        clampf(dt * (mod_ok(e, MOD_TURRET) ? 24.0f : 2.2f), 0.0f, 1.0f));
+
+    /* 履带扬尘 */
+    if (spd > 90.0f) {
+        e->dustAcc += dt * 12.0f;
+        while (e->dustAcc > 1.0f) {
+            float back = e->heading + PI_F + randf_range(-0.5f, 0.5f);
+            e->dustAcc -= 1.0f;
+            par_spawn_g(e->x + cosf(back) * e->r * 0.9f,
+                        e->y + sinf(back) * e->r * 0.9f,
+                        cosf(back) * 30.0f, sinf(back) * 30.0f,
+                        randf_range(0.25f, 0.6f), randf_range(2.0f, 4.0f),
+                        RGB32(96, 88, 70), -20.0f);
+        }
+    } else {
+        e->dustAcc = 0.0f;
+    }
+
+    if (e->cooldown > 0.0f) e->cooldown -= dt;
+    if ((mouse_pressed() || key_pressed(VK_SPACE)) && e->cooldown <= 0.0f) {
+        if (!mod_ok(e, MOD_GUN)) {
+            module_notice(e, "GUN DESTROYED - CANNOT FIRE", RGB32(255, 110, 90));
+        } else {
+            Entity *b = spawn(T_BULLET);
+            if (b) {
+                float ca = cosf(e->aim), sa = sinf(e->aim);
+                b->x = e->x + ca * (e->r + 16.0f);
+                b->y = e->y + sa * (e->r + 16.0f);
+                b->vx = ca * ps->bulletSpeed;
+                b->vy = sa * ps->bulletSpeed;
+                b->r = 4.5f;
+                b->life = 1.6f;
+                b->team = 0;
+                b->damage = ps->damage;
+                b->color = COLOR_BULLET;
+                b->update = upd_bullet;
+            }
+            e->cooldown = ps->fireCd;
+            e->muzzle = 0.07f;
+            if (g_shake < 2.5f) g_shake = 2.5f;
+        }
+    }
+}
+
+/* ---------- 9.3 子弹 ---------- */
+
+static void player_die(void)
+{
+    if (g_state != 0 || !g_player) return;
+    g_state = 1;
+    explode(g_player->x, g_player->y, COLOR_PLAYER, 44, 430.0f, 12.0f);
+    add_wreck(g_player);
+    g_player->active = 0;
+    g_entCount--;
+}
+
+static void damage_player(float dmg, float hx, float hy)
+{
+    if (g_state != 0 || !g_player) return;
+    g_hp -= (int)dmg;
+    if (g_hp < 0) g_hp = 0;
+    g_player->hp = g_hp;
+    g_flash = 0.25f;
+    g_shake = 8.0f;
+    g_player->hurt = 0.15f;
+    if (g_hp <= 0) {
+        player_die();
+        return;
+    }
+    module_on_hit(g_player, dmg, hx, hy);   /* 可能打坏模块，甚至打爆弹药架殉爆 */
+}
+
+/* 击毁一辆敌方坦克：加分、记击杀、爆炸、留残骸
+ * detonated = 1 表示弹药架殉爆带走的（爆炸更大、闪白更强） */
+static void destroy_tank_scored(Entity *t, int detonated)
+{
+    const TankSpec *sp;
+    if (!t->active) return;
+    sp = &g_specs[t->spec];
+    g_score += sp->score;
+    g_kills++;
+    explode(t->x, t->y, sp->body, detonated ? 50 : 34,
+            detonated ? 560.0f : 440.0f, detonated ? 14.0f : 8.0f);
+    g_flash = detonated ? 0.30f : 0.18f;
+    add_wreck(t);
+    kill(t);
+}
+
+static void damage_tank(Entity *t, float dmg, float hx, float hy)
+{
+    if (!t->active) return;
+    t->hp -= (int)dmg;
+    t->hurt = 0.14f;
+    if (t->hp <= 0) {
+        destroy_tank_scored(t, 0);
+        return;
+    }
+    module_on_hit(t, dmg, hx, hy);
+    if (!t->active) return;                 /* 弹药架殉爆可能已经把它带走了 */
+    if (t->hp <= 0) destroy_tank_scored(t, 0);
+}
+
+static void upd_bullet(Entity *e, float dt)
+{
+    int i, kind;
+
+    e->x += e->vx * dt;
+    e->y += e->vy * dt;
+    e->life -= dt;
+
+    if (e->life <= 0.0f ||
+        e->x < -40.0f || e->x > g_level->worldW + 40.0f ||
+        e->y < -40.0f || e->y > g_level->worldH + 40.0f) {
+        kill(e);
+        return;
+    }
+
+    kind = wall_kind_at(e->x, e->y);
+    if (kind >= 0) {
+        if (kind == K_WATER) {
+            burst(e->x, e->y, 7, RGB32(150, 210, 240), 190.0f);
+        } else if (kind == K_TREE) {
+            burst(e->x, e->y, 6, RGB32(70, 120, 60), 160.0f);
+        } else {
+            burst(e->x, e->y, 5, e->color, 150.0f);
+        }
+        kill(e);
+        return;
+    }
+
+    if (e->team == 0) {
+        for (i = 0; i < MAX_ENTITIES; i++) {
+            Entity *t = &g_ent[i];
+            if (!t->active || t->type != T_TANK) continue;
+            if (!circles_hit(e, t)) continue;
+            kill(e);
+            burst(t->x, t->y, 10, COLOR_BULLET, 250.0f);
+            damage_tank(t, e->damage, e->x, e->y);
+            return;
+        }
+    } else {
+        if (g_player && g_player->active && circles_hit(e, g_player)) {
+            kill(e);
+            burst(g_player->x, g_player->y, 11, RGB32(255, 140, 120), 270.0f);
+            damage_player(e->damage, e->x, e->y);
+            return;
+        }
+    }
+}
+
+/* ---------- 9.4 敌方 AI ---------- */
+
+static void upd_tank(Entity *e, float dt)
+{
+    const TankSpec *sp;
+    float dx, dy, dist, ax = 0.0f, ay = 0.0f, k, spd;
+    float oldX, oldY;
+
+    if (!e->active) return;
+    sp = &g_specs[e->spec];
+
+    if (e->hurt > 0.0f) e->hurt -= dt;
+    if (e->cooldown > 0.0f) e->cooldown -= dt;
+    if (e->muzzle > 0.0f) e->muzzle -= dt;
+    modules_update(e, dt);
+
+    if (!g_player || !g_player->active || g_state != 0) {
+        e->vx *= 0.9f;
+        e->vy *= 0.9f;
+        e->x += e->vx * dt;
+        e->y += e->vy * dt;
+        return;
+    }
+
+    dx = g_player->x - e->x;
+    dy = g_player->y - e->y;
+    dist = lenf(dx, dy);
+    if (dist < 0.01f) { dx = 1.0f; dy = 0.0f; dist = 1.0f; }
+
+    /* 三套性格：
+     *   重型      —— 直线压上去，几乎不绕圈
+     *   狙击      —— 你靠太近就往后撤
+     *   轻/中型   —— 保持距离同时绕圈找角度 */
+    if (e->spec == 2) {
+        if (dist > sp->keepDist) { ax = dx / dist; ay = dy / dist; }
+        else {
+            ax = -dy / dist * e->strafe * 0.35f;
+            ay =  dx / dist * e->strafe * 0.35f;
+            ax += dx / dist * 0.15f;
+            ay += dy / dist * 0.15f;
+        }
+    } else if (e->spec == 3) {
+        if (dist < sp->keepDist - 80.0f) {
+            ax = -dx / dist;
+            ay = -dy / dist;
+        } else if (dist > sp->keepDist + 120.0f) {
+            ax = dx / dist;
+            ay = dy / dist;
+        } else {
+            ax = -dy / dist * e->strafe;
+            ay =  dx / dist * e->strafe;
+        }
+    } else {
+        if (dist > sp->keepDist + 60.0f) {
+            ax = dx / dist;
+            ay = dy / dist;
+        } else if (dist < sp->keepDist - 60.0f) {
+            ax = -dx / dist;
+            ay = -dy / dist;
+        } else {
+            ax = -dy / dist * e->strafe;
+            ay =  dx / dist * e->strafe;
+        }
+    }
+
+    /* 被墙顶住过：改成沿墙边蹭着走，别一直顶着楼角/河岸不动 */
+    if (e->blockT > 0.0f) {
+        float rx = -ay * e->strafe;
+        float ry =  ax * e->strafe;
+        ax = ax * 0.25f + rx * 0.95f;
+        ay = ay * 0.25f + ry * 0.95f;
+        {
+            float l2 = lenf(ax, ay);
+            if (l2 > 0.001f) { ax /= l2; ay /= l2; }
+        }
+    }
+
+    k = clampf(dt * 6.0f, 0.0f, 1.0f);
+    {
+        float spdMax = sp->speed * tank_speed_mul(e);   /* 发动机 / 履带坏了会减速 */
+        e->vx = lerpf(e->vx, ax * spdMax, k);
+        e->vy = lerpf(e->vy, ay * spdMax, k);
+    }
+
+    oldX = e->x;
+    oldY = e->y;
+    e->x += e->vx * dt;
+    e->y += e->vy * dt;
+
+    resolve_walls(e);
+    if (e->x - e->r < 0.0f)            { e->x = e->r;                  e->vx = -e->vx * 0.4f; }
+    if (e->x + e->r > g_level->worldW) { e->x = g_level->worldW - e->r; e->vx = -e->vx * 0.4f; }
+    if (e->y - e->r < 0.0f)            { e->y = e->r;                  e->vy = -e->vy * 0.4f; }
+    if (e->y + e->r > g_level->worldH) { e->y = g_level->worldH - e->r; e->vy = -e->vy * 0.4f; }
+
+    /* 实际走了多远：远小于想走的速度就说明被挡住了 */
+    {
+        float moved = lenf(e->x - oldX, e->y - oldY) / (dt > 0.0001f ? dt : 0.0001f);
+        if (moved < sp->speed * tank_speed_mul(e) * 0.45f) e->blockT = 0.55f;
+        else if (e->blockT > 0.0f)     e->blockT -= dt;
+    }
+
+    /* 车体朝行进方向，炮塔朝你（炮塔座圈坏了转得极慢） */
+    spd = lenf(e->vx, e->vy);
+    if (spd > 25.0f)
+        e->heading = angle_lerp(e->heading, atan2f(e->vy, e->vx), clampf(dt * 4.0f, 0.0f, 1.0f));
+    e->aim = angle_lerp(e->aim, atan2f(dy, dx),
+                        clampf(dt * (mod_ok(e, MOD_TURRET) ? 4.5f : 1.0f), 0.0f, 1.0f));
+
+    /* 扬尘 */
+    if (spd > 70.0f) {
+        e->dustAcc += dt * 8.0f;
+        while (e->dustAcc > 1.0f) {
+            float back = e->heading + PI_F + randf_range(-0.5f, 0.5f);
+            e->dustAcc -= 1.0f;
+            par_spawn_g(e->x + cosf(back) * e->r, e->y + sinf(back) * e->r,
+                        cosf(back) * 25.0f, sinf(back) * 25.0f,
+                        randf_range(0.3f, 0.7f), randf_range(2.0f, 4.0f),
+                        RGB32(92, 84, 68), -20.0f);
+        }
+    } else {
+        e->dustAcc = 0.0f;
+    }
+
+    /* 残血冒黑烟 */
+    if (e->hp * 2 < e->maxHp) {
+        e->smokeAcc += dt * 14.0f;
+        while (e->smokeAcc > 1.0f) {
+            e->smokeAcc -= 1.0f;
+            par_spawn_g(e->x + randf_range(-6.0f, 6.0f), e->y + randf_range(-6.0f, 6.0f),
+                        randf_range(-14.0f, 14.0f), randf_range(-40.0f, -14.0f),
+                        randf_range(0.5f, 1.2f), randf_range(3.0f, 6.0f),
+                        RGB32(58, 56, 56), -30.0f);
+        }
+    }
+
+    /* 开火条件：火炮没坏、够得着、看得见、炮口基本对准 */
+    if (e->cooldown <= 0.0f && mod_ok(e, MOD_GUN) && dist < sp->range &&
+        los_clear(e->x, e->y, g_player->x, g_player->y)) {
+        float want = atan2f(dy, dx);
+        float diff = e->aim - want;
+        while (diff >  PI_F) diff -= 2.0f * PI_F;
+        while (diff < -PI_F) diff += 2.0f * PI_F;
+        if (fabsf(diff) < (e->spec == 2 ? 0.22f : 0.14f)) {
+            Entity *b = spawn(T_BULLET);
+            if (b) {
+                float ca = cosf(e->aim), sa = sinf(e->aim);
+                b->x = e->x + ca * (e->r + 16.0f);
+                b->y = e->y + sa * (e->r + 16.0f);
+                b->vx = ca * sp->bulletSpeed;
+                b->vy = sa * sp->bulletSpeed;
+                b->r = 4.5f;
+                b->life = 2.6f;
+                b->team = 1;
+                b->damage = sp->damage;
+                b->color = RGB32(255, 122, 96);
+                b->update = upd_bullet;
+            }
+            e->cooldown = sp->fireCd * randf_range(0.85f, 1.15f);
+            e->muzzle = 0.07f;
+            if (g_shake < 1.2f) g_shake = 1.2f;
+        }
+    }
+}
+
+/* ---------- 9.5 敌方刷新 ---------- */
+
+static const int g_spawnOrder[10] = { 0, 1, 0, 1, 2, 1, 0, 3, 2, 1 };
+
+static void spawn_enemy(void)
+{
+    int spec = (g_spawnSeq < 10) ? g_spawnOrder[g_spawnSeq] : (rand() % 4);
+    const TankSpec *sp = &g_specs[spec];
+    Entity *t = spawn(T_TANK);
+    float x = 0.0f, y = 0.0f;
+
+    g_spawnSeq++;
+    if (!t) return;
+
+    find_spot(&x, &y, sp->radius, 420.0f);
+    t->x = x;
+    t->y = y;
+    t->r = sp->radius;
+    t->hp = (int)sp->hp;
+    t->maxHp = (int)sp->hp;
+    t->spec = spec;
+    t->team = 1;
+    t->strafe = (randf() < 0.5f) ? -1.0f : 1.0f;
+    t->aim = atan2f(g_level->spawnY - y, g_level->spawnX - x);
+    t->heading = t->aim;
+    t->color = sp->body;
+    t->update = upd_tank;
+    modules_init(t, sp->hp);
+}
+
+/* ---------- 9.6 重置 ---------- */
+
+static void reset_game(void)
+{
+    int i, n;
+
+    g_level = &g_levels[g_levelIdx];
+    g_rng = 20260101u + (unsigned)g_levelIdx * 7919u;
+
+    ents_clear();
+    par_clear();
+    wreck_clear();
+    build_world();
+
+    g_score = 0;
+    g_kills = 0;
+    g_state = 0;
+    g_flash = 0.0f;
+    g_shake = 0.0f;
+    g_shakeX = g_shakeY = 0.0f;
+    g_enemyMax = MAX_ENEMIES;        /* 场上最多 2 辆，打死一辆才补一辆 */
+    g_spawnSeq = 0;
+    g_time = 0.0f;
+    g_playerNotice[0] = '\0';
+    g_playerNoticeT = 0.0f;
+
+    g_playerMaxHp = (int)g_playerSpecs[PLAYER_SPEC].hp;
+    g_hp = g_playerMaxHp;
+
+    g_player = spawn(T_PLAYER);
+    if (g_player) {
+        g_player->x = g_level->spawnX;
+        g_player->y = g_level->spawnY;
+        g_player->spec = PLAYER_SPEC;
+        g_player->r = g_specs[PLAYER_SPEC].radius;
+        g_player->maxHp = g_playerMaxHp;
+        g_player->hp = g_hp;
+        g_player->heading = 0.0f;
+        g_player->aim = 0.0f;
+        g_player->color = COLOR_PLAYER;
+        g_player->update = upd_player;
+        modules_init(g_player, (float)g_playerMaxHp);
+        resolve_walls(g_player);
+    }
+
+    /* 镜头直接怼到出生点，别从上一个地图滑过来 */
+    g_camX = clampf(g_level->spawnX - WIN_W * 0.5f, 0.0f, g_level->worldW - WIN_W);
+    g_camY = clampf(g_level->spawnY - WIN_H * 0.5f, 0.0f, g_level->worldH - WIN_H);
+
+    n = g_enemyMax;
+    for (i = 0; i < n; i++) spawn_enemy();
+}
+
+/* 玩家换车：按 1/2/3/4 切换 轻/中/重/狙。
+ * 当前血量百分比保留（不会靠换车回满血），新载具的 5 个模块完好 */
+static void player_switch_vehicle(int spec)
+{
+    Entity *p = g_player;
+    float ratio;
+    char buf[48];
+
+    if (!p || !p->active || g_state != 0) return;
+    if (spec < 0 || spec >= 4 || spec == p->spec) return;
+
+    ratio = (g_playerMaxHp > 0) ? (float)g_hp / (float)g_playerMaxHp : 1.0f;
+    p->spec = spec;
+    p->r = g_specs[spec].radius;
+    g_playerMaxHp = (int)g_playerSpecs[spec].hp;
+    g_hp = (int)((float)g_playerMaxHp * ratio + 0.5f);
+    if (g_hp < 1) g_hp = 1;
+    if (g_hp > g_playerMaxHp) g_hp = g_playerMaxHp;
+    p->maxHp = g_playerMaxHp;
+    p->hp = g_hp;
+    p->cooldown = 0.25f;             /* 换车后炮闩稍等一下，免得瞬间连射 */
+    p->vx *= 0.4f;
+    p->vy *= 0.4f;
+    modules_init(p, (float)g_playerMaxHp);
+    resolve_walls(p);
+
+    snprintf(buf, sizeof(buf), "SWITCHED TO %s", g_specs[spec].name);
+    module_notice(p, buf, COLOR_ACCENT);
+}
+
+/* =========================== 10. 全局更新 ================================ */
+
+static void camera_update(float dt)
+{
+    float tx, ty;
+    if (!g_level) return;
+
+    if (g_player && g_player->active) {
+        tx = g_player->x - WIN_W * 0.5f;
+        ty = g_player->y - WIN_H * 0.5f;
+    } else {
+        tx = g_level->worldW * 0.5f - WIN_W * 0.5f;
+        ty = g_level->worldH * 0.5f - WIN_H * 0.5f;
+    }
+    tx = clampf(tx, 0.0f, maxf(0.0f, g_level->worldW - WIN_W));
+    ty = clampf(ty, 0.0f, maxf(0.0f, g_level->worldH - WIN_H));
+
+    g_camX = lerpf(g_camX, tx, clampf(dt * 9.0f, 0.0f, 1.0f));
+    g_camY = lerpf(g_camY, ty, clampf(dt * 9.0f, 0.0f, 1.0f));
+}
+
+static void update_all(float dt)
+{
+    int i;
+
+    g_time += dt;
+
+    for (i = 0; i < MAX_ENTITIES; i++) {
+        Entity *e = &g_ent[i];
+        if (!e->active) continue;
+        if (e->update) e->update(e, dt);
+    }
+
+    par_update(dt);
+
+    /* 残骸冒烟 */
+    for (i = 0; i < MAX_WRECKS; i++) {
+        Wreck *w = &g_wreck[i];
+        if (!w->active) continue;
+        w->life -= dt;
+        if (w->life <= 0.0f) { w->active = 0; continue; }
+        if (w->life > 18.0f) {
+            w->smokeAcc += dt * 10.0f;
+            while (w->smokeAcc > 1.0f) {
+                w->smokeAcc -= 1.0f;
+                par_spawn_g(w->x + randf_range(-8.0f, 8.0f), w->y + randf_range(-8.0f, 8.0f),
+                            randf_range(-16.0f, 16.0f), randf_range(-52.0f, -18.0f),
+                            randf_range(0.8f, 1.8f), randf_range(4.0f, 8.0f),
+                            RGB32(52, 50, 50), -26.0f);
+            }
+        }
+    }
+
+    if (g_flash > 0.0f) g_flash -= dt * 3.0f;
+    if (g_flash < 0.0f) g_flash = 0.0f;
+    if (g_playerNoticeT > 0.0f) g_playerNoticeT -= dt;
+
+    if (g_shake > 0.0f) {
+        g_shake -= dt * 26.0f;
+        if (g_shake < 0.0f) g_shake = 0.0f;
+        g_shakeX = randf_range(-g_shake, g_shake);
+        g_shakeY = randf_range(-g_shake, g_shake);
+    } else {
+        g_shakeX = g_shakeY = 0.0f;
+    }
+
+    /* 场上永远最多 MAX_ENEMIES(2) 辆：只有打死一辆、空出位置，才会补刷下一辆 */
+    g_enemyMax = MAX_ENEMIES;
+    if (g_state == 0) {
+        int alive = 0;
+        for (i = 0; i < MAX_ENTITIES; i++)
+            if (g_ent[i].active && g_ent[i].type == T_TANK) alive++;
+        if (alive < g_enemyMax) spawn_enemy();
+    }
+
+    camera_update(dt);
+}
+
+/* =========================== 11. 渲染场景 ================================ */
+
+static unsigned shade(unsigned c, float f)
+{
+    float r = (float)((c >> 16) & 0xFF) * f;
+    float g = (float)((c >> 8) & 0xFF) * f;
+    float b = (float)(c & 0xFF) * f;
+    if (r > 255.0f) r = 255.0f;
+    if (g > 255.0f) g = 255.0f;
+    if (b > 255.0f) b = 255.0f;
+    return RGB32((unsigned)r, (unsigned)g, (unsigned)b);
+}
+
+static int in_view(float x, float y, float pad)
+{
+    return x > g_camX - pad && x < g_camX + WIN_W + pad &&
+           y > g_camY - pad && y < g_camY + WIN_H + pad;
+}
+
+static void fill_rect_blend(int x, int y, int w, int h, unsigned c, float a)
+{
+    int iy, ix;
+    if (w <= 0 || h <= 0) return;
+    for (iy = y; iy < y + h; iy++)
+        for (ix = x; ix < x + w; ix++)
+            blend_px(ix, iy, c, a);
+}
+
+/* ---------- 11.1 地面 ---------- */
+
+static void draw_ground(void)
+{
+    int i, k;
+    const Level *L = g_level;
+
+    clear(L->floorCol);
+
+    /* 地色调斑：三层同心椭圆，边缘过渡开，不会出现一圈生硬的圆 */
+    for (i = 0; i < L->patchCount; i++) {
+        const Patch *p = &L->patches[i];
+        if (!in_view(p->x, p->y, p->r + 40.0f)) continue;
+        fill_ellipse(TO_SX(p->x), TO_SY(p->y), p->r, p->r * 0.74f,
+                     mix_col(L->floorCol, p->col, 0.22f));
+        fill_ellipse(TO_SX(p->x) - p->r * 0.04f, TO_SY(p->y) - p->r * 0.03f,
+                     p->r * 0.82f, p->r * 0.60f, mix_col(L->floorCol, p->col, 0.55f));
+        fill_ellipse(TO_SX(p->x) - p->r * 0.08f, TO_SY(p->y) - p->r * 0.06f,
+                     p->r * 0.62f, p->r * 0.44f, p->col);
+    }
+
+    /* 路 */
+    for (i = 0; i < L->roadCount; i++) {
+        const RectF *r = &L->roads[i];
+        int x0 = (int)TO_SX(r->x), y0 = (int)TO_SY(r->y);
+        int ww = (int)r->w, hh = (int)r->h;
+        fill_rect(x0, y0, ww, hh, L->roadCol);
+        if (r->w > r->h) {
+            for (k = 20; k < ww - 30; k += 90)
+                fill_rect(x0 + k, y0 + hh / 2 - 2, 44, 4, L->roadLine);
+        } else {
+            for (k = 20; k < hh - 30; k += 90)
+                fill_rect(x0 + ww / 2 - 2, y0 + k, 4, 44, L->roadLine);
+        }
+    }
+
+    /* 水 + 桥 */
+    for (i = 0; i < L->waterCount; i++) {
+        const RectF *r = &L->waters[i];
+        int x0 = (int)TO_SX(r->x), y0 = (int)TO_SY(r->y);
+        int ww = (int)r->w, hh = (int)r->h;
+        int row, seg;
+        fill_rect(x0, y0, ww, hh, L->waterCol);
+        /* 波纹：一排排会横向漂的小短线 */
+        for (row = 8; row < hh; row += 24) {
+            float phase = g_time * 26.0f + (float)row * 0.7f;
+            for (seg = -40; seg < ww; seg += 64) {
+                int sx = x0 + seg + (int)(phase) % 64;
+                int sy = y0 + row;
+                fill_rect(sx, sy, 26, 2, shade(L->waterCol, 1.45f));
+            }
+        }
+        /* 岸边压一圈深色 */
+        fill_rect(x0, y0, ww, 4, shade(L->waterCol, 0.7f));
+    }
+    /* 相邻两段水之间就是桥：铺一块木板桥面 */
+    for (i = 0; i + 1 < L->waterCount; i++) {
+        const RectF *a = &L->waters[i], *b = &L->waters[i + 1];
+        if (fabsf(a->x - b->x) > 1.0f || fabsf(a->w - b->w) > 1.0f) continue;
+        {
+            float gy0 = a->y + a->h, gy1 = b->y;
+            int x0, y0, ww, hh, k;
+            if (gy1 - gy0 < 20.0f) continue;
+            x0 = (int)TO_SX(a->x); y0 = (int)TO_SY(gy0);
+            ww = (int)a->w; hh = (int)(gy1 - gy0);
+            fill_rect(x0, y0, ww, hh, RGB32(96, 82, 60));
+            for (k = 0; k < hh; k += 10)
+                fill_rect(x0, y0 + k, ww, 2, RGB32(72, 60, 42));
+            fill_rect(x0, y0, 5, hh, RGB32(126, 110, 84));
+            fill_rect(x0 + ww - 5, y0, 5, hh, RGB32(126, 110, 84));
+        }
+    }
+
+    /* 草簇：三根会飘的小草 */
+    for (i = 0; i < g_tuftCount; i++) {
+        const Tuft *t = &g_tuft[i];
+        float sx, sy, sway;
+        if (!in_view(t->x, t->y, 20.0f)) continue;
+        sx = TO_SX(t->x); sy = TO_SY(t->y);
+        sway = sinf(g_time * 2.2f + t->phase) * 1.6f;
+        line_f(sx, sy, sx + sway, sy - t->h, t->col);
+        line_f(sx + 2.0f, sy, sx + 2.0f + sway * 0.7f, sy - t->h * 0.72f, t->col);
+        line_f(sx - 2.0f, sy, sx - 2.0f + sway * 0.8f, sy - t->h * 0.62f, t->col);
+    }
+}
+
+/* ---------- 11.2 场景物件 ---------- */
+
+static void draw_building(const Wall *w)
+{
+    int x0 = (int)TO_SX(w->x), y0 = (int)TO_SY(w->y);
+    int ww = (int)w->w, hh = (int)w->h;
+    float v = 0.92f + fmodf(fabsf(w->x * 0.011f + w->y * 0.017f), 1.0f) * 0.20f;
+    unsigned fill = shade(g_level->wallFill, v);
+    unsigned edge = g_level->wallEdge;
+    int i;
+
+    /* 阴影：往右下偏，立刻有"立着"的感觉 */
+    fill_rect_blend(x0 + 11, y0 + 13, ww, hh, RGB32(0, 0, 0), 0.36f);
+
+    /* 外墙 */
+    fill_rect(x0, y0, ww, hh, shade(fill, 0.55f));
+    /* 屋顶：内缩一圈 */
+    fill_rect(x0 + 5, y0 + 5, ww - 10, hh - 10, fill);
+    /* 屋顶板缝：细网格，让大块屋顶不是一块死板 */
+    for (i = x0 + 26; i < x0 + ww - 14; i += 26)
+        fill_rect(i, y0 + 8, 1, hh - 16, shade(fill, 0.88f));
+    for (i = y0 + 26; i < y0 + hh - 14; i += 26)
+        fill_rect(x0 + 8, i, ww - 16, 1, shade(fill, 0.88f));
+    /* 屋脊：一条对角线，弱一点，别抢戏 */
+    line(x0 + 8, y0 + 8, x0 + ww - 9, y0 + hh - 9, shade(fill, 1.12f));
+    /* 屋顶设备：通风口 / 水箱（位置由坐标定死，不闪） */
+    for (i = 0; i < 3; i++) {
+        int bx = x0 + 16 + (int)fmodf(fabsf(w->x * 0.37f + (float)i * 47.0f), (float)maxi(1, ww - 48));
+        int by = y0 + 18 + (int)fmodf(fabsf(w->y * 0.53f + (float)i * 31.0f), (float)maxi(1, hh - 44));
+        fill_rect(bx + 1, by + 2, 17, 12, shade(fill, 0.6f));
+        fill_rect(bx, by, 17, 11, shade(fill, 0.78f));
+        fill_rect(bx, by, 17, 2, shade(fill, 1.32f));
+    }
+    /* 顶沿高光 + 左侧受光边 */
+    fill_rect(x0, y0, ww, 4, edge);
+    fill_rect(x0, y0, 4, hh, shade(edge, 0.92f));
+    rect_outline(x0 + 4, y0 + 4, ww - 8, hh - 8, shade(edge, 0.62f));
+}
+
+static void draw_tree(const Wall *w)
+{
+    float cx = TO_SX(w->x + w->w * 0.5f);
+    float cy = TO_SY(w->y + w->h * 0.5f);
+    float sway = sinf(g_time * 1.3f + w->x * 0.05f) * 2.6f;
+    unsigned dark = RGB32(26, 56, 32), mid = RGB32(40, 84, 44), lit = RGB32(62, 116, 58);
+
+    fill_ellipse_blend(cx + 6.0f, cy + 10.0f, 26.0f, 12.0f, RGB32(0, 0, 0), 0.32f);
+    fill_rect((int)cx - 3, (int)cy - 4, 6, 12, RGB32(66, 50, 34));
+    fill_ellipse(cx + sway, cy - 6.0f, 22.0f, 20.0f, dark);
+    fill_ellipse(cx - 7.0f + sway, cy - 2.0f, 16.0f, 14.0f, mid);
+    fill_ellipse(cx + 8.0f + sway, cy - 1.0f, 15.0f, 13.0f, mid);
+    fill_ellipse(cx - 2.0f + sway, cy - 10.0f, 13.0f, 11.0f, lit);
+}
+
+static void draw_rock(const Wall *w)
+{
+    float cx = TO_SX(w->x + w->w * 0.5f);
+    float cy = TO_SY(w->y + w->h * 0.5f);
+    float rx = w->w * 0.5f, ry = w->h * 0.5f;
+
+    fill_ellipse_blend(cx + 4.0f, cy + 6.0f, rx * 1.0f, ry * 0.55f, RGB32(0, 0, 0), 0.28f);
+    fill_ellipse(cx, cy, rx, ry, RGB32(96, 100, 104));
+    fill_ellipse(cx - rx * 0.22f, cy - ry * 0.25f, rx * 0.62f, ry * 0.55f, RGB32(126, 130, 134));
+    fill_ellipse(cx + rx * 0.3f, cy + ry * 0.3f, rx * 0.4f, ry * 0.3f, RGB32(74, 78, 82));
+}
+
+static void draw_sandbag(const Wall *w)
+{
+    int x0 = (int)TO_SX(w->x), y0 = (int)TO_SY(w->y);
+    int ww = (int)w->w, hh = (int)w->h;
+    int row, col;
+    fill_rect_blend(x0 + 6, y0 + 8, ww, hh, RGB32(0, 0, 0), 0.28f);
+    for (row = 0; row < hh; row += 12) {
+        for (col = 0; col < ww; col += 26) {
+            int bx = x0 + col + ((row / 12) % 2 ? 12 : 0);
+            unsigned c = ((col + row) % 3 == 0) ? RGB32(150, 138, 100) : RGB32(126, 116, 84);
+            fill_ellipse((float)bx + 12.0f, (float)y0 + (float)row + 6.0f, 12.0f, 6.0f, c);
+            fill_ellipse((float)bx + 12.0f, (float)y0 + (float)row + 4.5f, 9.0f, 3.5f, shade(c, 1.18f));
+        }
+    }
+}
+
+static void draw_walls(void)
+{
+    int i;
+    int order[MAX_WALLS];
+    int n = 0;
+
+    /* 先铺一遍大阴影，再按 y 排序画，树和楼才有前后关系 */
+    for (i = 0; i < g_wallCount; i++) {
+        const Wall *w = &g_wall[i];
+        if (!in_view(w->x + w->w * 0.5f, w->y + w->h * 0.5f, 90.0f)) continue;
+        order[n++] = i;
+    }
+    for (i = 1; i < n; i++) {
+        int v = order[i], j = i - 1;
+        float kb = g_wall[v].y + g_wall[v].h;
+        while (j >= 0 && (g_wall[order[j]].y + g_wall[order[j]].h) > kb) {
+            order[j + 1] = order[j];
+            j--;
+        }
+        order[j + 1] = v;
+    }
+
+    for (i = 0; i < n; i++) {
+        const Wall *w = &g_wall[order[i]];
+        switch (w->kind) {
+        case K_BUILDING: draw_building(w); break;
+        case K_TREE:     draw_tree(w);     break;
+        case K_ROCK:     draw_rock(w);     break;
+        case K_SANDBAG:  draw_sandbag(w);  break;
+        case K_WATER:    break;            /* 河在地面那一层已经画过（带波纹），这里不能再盖一层 */
+        default: break;
+        }
+    }
+}
+
+/* ---------- 11.3 坦克外形 ---------- */
+/* （TankShape 和 g_shape 已经挪到第 9 节，模块命中判定也要用） */
+
+/* 把车体局部坐标转到屏幕坐标 */
+static void tank_pt(const Entity *e, float ang, float lx, float ly, float *sx, float *sy)
+{
+    float ca = cosf(ang), sa = sinf(ang);
+    float wx = e->x + lx * ca - ly * sa;
+    float wy = e->y + lx * sa + ly * ca;
+    *sx = TO_SX(wx) + g_shakeX;
+    *sy = TO_SY(wy) + g_shakeY;
+}
+
+static void tank_poly(const Entity *e, float ang, const float *lx, const float *ly,
+                      int n, unsigned c)
+{
+    float sx[16], sy[16];
+    int i;
+    if (n > 16) n = 16;
+    for (i = 0; i < n; i++) tank_pt(e, ang, lx[i], ly[i], &sx[i], &sy[i]);
+    poly_fill(sx, sy, n, c);
+}
+
+static void draw_tank_body(const Entity *e, const TankShape *sh, unsigned body, unsigned trim,
+                           float tint)
+{
+    unsigned dark = shade(trim, 0.72f);
+    float hw = sh->hw, hl = sh->hl;
+    float lx[10], ly[10];
+    int k;
+
+    /* --- 影子 --- */
+    fill_ellipse_blend(TO_SX(e->x) + 5.0f + g_shakeX, TO_SY(e->y) + 8.0f + g_shakeY,
+                       hl * 1.02f, hw * 1.16f, RGB32(0, 0, 0), 0.34f);
+
+    /* --- 两条履带：外框 + 内带 + 履带板齿 --- */
+    for (k = -1; k <= 1; k += 2) {
+        float ty = (float)k * (hw + sh->trackW * 0.40f);
+        float tw = sh->trackW;
+        int t;
+
+        /* 外框（最暗） */
+        lx[0] =  hl * 0.995f; ly[0] = ty - tw * 0.5f;
+        lx[1] =  hl * 0.995f; ly[1] = ty + tw * 0.5f;
+        lx[2] = -hl * 0.995f; ly[2] = ty + tw * 0.5f;
+        lx[3] = -hl * 0.995f; ly[3] = ty - tw * 0.5f;
+        tank_poly(e, e->heading, lx, ly, 4, shade(trim, 0.42f));
+
+        /* 内带（稍亮，表示履带表面） */
+        lx[0] =  hl * 0.93f; ly[0] = ty - tw * 0.30f;
+        lx[1] =  hl * 0.93f; ly[1] = ty + tw * 0.30f;
+        lx[2] = -hl * 0.93f; ly[2] = ty + tw * 0.30f;
+        lx[3] = -hl * 0.93f; ly[3] = ty - tw * 0.30f;
+        tank_poly(e, e->heading, lx, ly, 4, shade(trim, 0.78f));
+
+        /* 履带板：一条条横齿 */
+        for (t = -8; t <= 8; t++) {
+            float px = (float)t * (hl * 0.98f / 8.0f);
+            float x0, y0, x1, y1;
+            tank_pt(e, e->heading, px, ty - tw * 0.46f, &x0, &y0);
+            tank_pt(e, e->heading, px, ty + tw * 0.46f, &x1, &y1);
+            line((int)x0, (int)y0, (int)x1, (int)y1, shade(trim, 1.02f));
+        }
+    }
+
+    /* --- 车体（前部收窄的八边形，比正圆像坦克） --- */
+    lx[0] =  hl * 0.96f; ly[0] = -hw * 0.52f;
+    lx[1] =  hl * 1.02f; ly[1] =  0.0f;
+    lx[2] =  hl * 0.96f; ly[2] =  hw * 0.52f;
+    lx[3] = -hl * 0.62f; ly[3] =  hw * 1.0f;
+    lx[4] = -hl * 1.00f; ly[4] =  hw * 0.66f;
+    lx[5] = -hl * 1.00f; ly[5] = -hw * 0.66f;
+    lx[6] = -hl * 0.62f; ly[6] = -hw * 1.0f;
+    tank_poly(e, e->heading, lx, ly, 7, dark);        /* 先画一圈暗边 */
+    {
+        float ix[7], iy[7];
+        int i;
+        for (i = 0; i < 7; i++) { ix[i] = lx[i] * 0.92f; iy[i] = ly[i] * 0.9f; }
+        tank_poly(e, e->heading, ix, iy, 7, body);
+    }
+
+    /* 首上装甲高光 */
+    lx[0] = hl * 0.94f; ly[0] = -hw * 0.46f;
+    lx[1] = hl * 0.99f; ly[1] =  0.0f;
+    lx[2] = hl * 0.94f; ly[2] =  hw * 0.46f;
+    lx[3] = hl * 0.42f; ly[3] =  hw * 0.40f;
+    lx[4] = hl * 0.42f; ly[4] = -hw * 0.40f;
+    tank_poly(e, e->heading, lx, ly, 5, shade(body, 1.10f * tint));
+
+    /* 后部动力舱：暗一块 */
+    lx[0] = -hl * 0.30f; ly[0] = -hw * 0.72f;
+    lx[1] = -hl * 0.30f; ly[1] =  hw * 0.72f;
+    lx[2] = -hl * 0.95f; ly[2] =  hw * 0.60f;
+    lx[3] = -hl * 0.95f; ly[3] = -hw * 0.60f;
+    tank_poly(e, e->heading, lx, ly, 4, shade(body, 0.80f * tint));
+
+    /* 侧裙板线 */
+    {
+        float x0, y0, x1, y1;
+        tank_pt(e, e->heading, -hl * 0.9f, -hw * 0.98f, &x0, &y0);
+        tank_pt(e, e->heading,  hl * 0.9f, -hw * 0.98f, &x1, &y1);
+        line((int)x0, (int)y0, (int)x1, (int)y1, shade(body, 1.3f));
+        tank_pt(e, e->heading, -hl * 0.9f,  hw * 0.98f, &x0, &y0);
+        tank_pt(e, e->heading,  hl * 0.9f,  hw * 0.98f, &x1, &y1);
+        line((int)x0, (int)y0, (int)x1, (int)y1, shade(body, 1.3f));
+    }
+
+    /* 迷彩：两小块深色斑 */
+    lx[0] = hl * 0.15f; ly[0] = -hw * 0.62f;
+    lx[1] = hl * 0.55f; ly[1] = -hw * 0.18f;
+    lx[2] = hl * 0.10f; ly[2] =  hw * 0.05f;
+    tank_poly(e, e->heading, lx, ly, 3, shade(body, 0.80f * tint));
+    if (sh->hw > 12.0f) {
+        lx[0] = -hl * 0.55f; ly[0] = -hw * 0.30f;
+        lx[1] = -hl * 0.20f; ly[1] =  hw * 0.10f;
+        lx[2] = -hl * 0.60f; ly[2] =  hw * 0.45f;
+        tank_poly(e, e->heading, lx, ly, 3, shade(body, 0.86f * tint));
+    }
+
+    /* 前灯 + 尾部排气口：几颗小点，远看就有"车"的辨识度 */
+    {
+        float x0, y0;
+        tank_pt(e, e->heading, hl * 0.94f, -hw * 0.60f, &x0, &y0);
+        fill_ellipse(x0, y0, 2.6f, 2.6f, RGB32(236, 230, 186));
+        tank_pt(e, e->heading, hl * 0.94f,  hw * 0.60f, &x0, &y0);
+        fill_ellipse(x0, y0, 2.6f, 2.6f, RGB32(236, 230, 186));
+        tank_pt(e, e->heading, -hl * 0.99f, -hw * 0.40f, &x0, &y0);
+        fill_ellipse(x0, y0, 3.2f, 3.2f, RGB32(22, 22, 24));
+        tank_pt(e, e->heading, -hl * 0.99f,  hw * 0.40f, &x0, &y0);
+        fill_ellipse(x0, y0, 3.2f, 3.2f, RGB32(22, 22, 24));
+    }
+
+    /* --- 炮塔 --- */
+    {
+        float tx = TO_SX(e->x) + g_shakeX, ty = TO_SY(e->y) + g_shakeY;
+        float ca = cosf(e->aim), sa = sinf(e->aim);
+        float r = sh->turret;
+
+        /* 炮塔座圈 */
+        fill_ellipse(tx, ty, r * 1.14f, r * 1.14f, shade(dark, 0.78f));
+        /* 炮塔尾舱：往后伸一块，圆炮塔就不会像个球 */
+        {
+            float bx = tx - ca * r * 1.35f, by = ty - sa * r * 1.35f;
+            sline(tx - ca * r * 0.2f, ty - sa * r * 0.2f, bx, by, r * 1.0f, shade(body, 0.86f * tint));
+        }
+        /* 炮塔本体 */
+        fill_ellipse(tx - ca * r * 0.10f, ty - sa * r * 0.10f, r, r, shade(body, 0.95f * tint));
+        /* 炮盾：炮塔前面那块 */
+        fill_ellipse(tx + ca * r * 0.55f, ty + sa * r * 0.55f, r * 0.5f, r * 0.5f, shade(body, 1.06f * tint));
+
+        /* 车长塔 + 舱盖（颜色别太跳，不然远看是个白点） */
+        fill_ellipse(tx - ca * r * 0.20f - sa * r * 0.36f,
+                     ty - sa * r * 0.20f + ca * r * 0.36f, r * 0.30f, r * 0.30f, shade(body, 0.80f * tint));
+        fill_ellipse(tx - ca * r * 0.20f - sa * r * 0.36f,
+                     ty - sa * r * 0.20f + ca * r * 0.36f, r * 0.15f, r * 0.15f, shade(body, 1.12f * tint));
+
+        /* --- 炮管：先描一圈黑边，再盖本体，最后加粗炮口制退器 --- */
+        {
+            float bx = tx + ca * r * 0.75f, by = ty + sa * r * 0.75f;
+            float ex = tx + ca * sh->barrel, ey = ty + sa * sh->barrel;
+            sline(bx, by, ex, ey, sh->barW + 2.4f, RGB32(14, 14, 16));
+            sline(bx, by, ex, ey, sh->barW, shade(body, 0.70f * tint));
+            sline(bx, by, tx + ca * (sh->barrel - 9.0f), ty + sa * (sh->barrel - 9.0f),
+                  sh->barW * 0.45f, shade(body, 1.22f * tint));
+            /* 炮口制退器 */
+            {
+                float mx = tx + ca * (sh->barrel - 2.0f);
+                float my = ty + sa * (sh->barrel - 2.0f);
+                fill_ellipse(mx, my, sh->barW * 0.80f + 1.0f, sh->barW * 0.80f + 1.0f, RGB32(14, 14, 16));
+                fill_ellipse(mx, my, sh->barW * 0.72f, sh->barW * 0.72f, shade(body, 0.95f * tint));
+            }
+        }
+
+        /* 炮口火光 */
+        if (e->muzzle > 0.0f) {
+            float mx = tx + ca * (sh->barrel + 4.0f);
+            float my = ty + sa * (sh->barrel + 4.0f);
+            fill_ellipse_blend(mx, my, 16.0f, 12.0f, RGB32(255, 214, 120), 0.85f);
+            fill_ellipse(mx, my, 7.0f, 6.0f, RGB32(255, 250, 220));
+        }
+    }
+
+    /* 挨打闪白 */
+    if (e->hurt > 0.0f) {
+        float a = clampf(e->hurt / 0.14f, 0.0f, 1.0f) * 0.55f;
+        fill_ellipse_blend(TO_SX(e->x) + g_shakeX, TO_SY(e->y) + g_shakeY,
+                           sh->hl * 0.95f, sh->hw * 1.1f, RGB32(255, 255, 255), a);
+    }
+}
+
+static int tank_has_damage(const Entity *e)
+{
+    int m;
+    if (e->hp < e->maxHp) return 1;
+    for (m = 0; m < MOD_COUNT; m++)
+        if (e->modHp[m] < e->modMax[m]) return 1;
+    return 0;
+}
+
+static void draw_tank_hp(const Entity *e, const TankShape *sh)
+{
+    if (e->maxHp <= 0 || !tank_has_damage(e)) return;
+    {
+        float ratio = (float)e->hp / (float)e->maxHp;
+        int w = (int)(sh->hw * 2.6f);
+        int x = (int)(TO_SX(e->x) + g_shakeX) - w / 2;
+        int y = (int)(TO_SY(e->y) + g_shakeY) - (int)sh->hl - 16;
+        int m;
+        fill_rect_blend(x - 1, y - 1, w + 2, 12, RGB32(0, 0, 0), 0.55f);
+        fill_rect(x, y, (int)((float)w * ratio), 4,
+                  (ratio > 0.4f) ? RGB32(120, 230, 140) : RGB32(255, 90, 90));
+        /* 模块小格：绿=完好，黄=受损，红=已损坏 */
+        {
+            int pw = 5, gap = 2, total = MOD_COUNT * pw + (MOD_COUNT - 1) * gap;
+            int px0 = x + (w - total) / 2;
+            for (m = 0; m < MOD_COUNT; m++) {
+                float r = (e->modMax[m] > 0.0f) ? e->modHp[m] / e->modMax[m] : 0.0f;
+                unsigned c = (r <= 0.0f) ? RGB32(255, 70, 70)
+                           : (r < 0.5f ? RGB32(255, 200, 80) : RGB32(90, 220, 140));
+                if (e->modHurt[m] > 0.0f) c = RGB32(255, 255, 255);
+                fill_rect(px0 + m * (pw + gap), y + 6, pw, 4, c);
+            }
+        }
+    }
+}
+
+/* 敌方坦克头顶的模块提示：TRACKS DESTROYED! / AMMO RACK DETONATION! ... */
+static void draw_tank_notice(const Entity *e)
+{
+    int w, x, y;
+    if (e->noticeT <= 0.0f || e->notice[0] == '\0') return;
+    if (!in_view(e->x, e->y, 120.0f)) return;
+    w = (int)strlen(e->notice) * 8;
+    x = (int)(TO_SX(e->x) + g_shakeX) - w / 2;
+    y = (int)(TO_SY(e->y) + g_shakeY) - (int)g_shape[e->spec].hl - 38;
+    fill_rect_blend(x - 4, y - 2, w + 8, 16, RGB32(0, 0, 0), 0.55f);
+    draw_text(x, y, e->notice, e->noticeCol, -1);
+}
+
+static void draw_wrecks(void)
+{
+    int i;
+    for (i = 0; i < MAX_WRECKS; i++) {
+        Wreck *w = &g_wreck[i];
+        const TankShape *sh;
+        float fade;
+        float sx, sy;
+        if (!w->active) continue;
+        if (!in_view(w->x, w->y, 80.0f)) continue;
+        sh = &g_shape[w->spec];
+        fade = clampf(w->life / 6.0f, 0.15f, 1.0f);
+        sx = TO_SX(w->x) + g_shakeX;
+        sy = TO_SY(w->y) + g_shakeY;
+
+        fill_ellipse_blend(sx + 5.0f, sy + 8.0f, sh->hl, sh->hw * 1.15f, RGB32(0, 0, 0), 0.32f);
+        {
+            Entity tmp;
+            memset(&tmp, 0, sizeof(tmp));    /* 造一个只用来画图的临时实体 */
+            tmp.active = 1;
+            tmp.x = w->x; tmp.y = w->y;
+            tmp.heading = w->heading;
+            tmp.aim = w->aim;
+            tmp.hurt = 0.0f;
+            tmp.muzzle = 0.0f;
+            draw_tank_body(&tmp, sh, shade(RGB32(58, 54, 50), fade + 0.35f),
+                           RGB32(28, 26, 24), 0.85f);
+            /* 车体的炮塔会按 tmp.aim 画，这里正好是残骸的炮口朝向 */
+        }
+        /* 还在烧：跳动的小火苗 */
+        if (w->life > 14.0f) {
+            float flick = 0.6f + 0.4f * sinf(g_time * 14.0f + w->x);
+            fill_ellipse_blend(sx + randf_range(-4.0f, 4.0f), sy + randf_range(-4.0f, 4.0f),
+                               7.0f * flick, 6.0f * flick, RGB32(255, 150, 60), 0.55f);
+        }
+    }
+}
+
+static void draw_bullet(const Entity *e)
+{
+    float bx = TO_SX(e->x) + g_shakeX, by = TO_SY(e->y) + g_shakeY;
+    /* 曳光：一条逐渐变细的尾巴 */
+    line_f(bx, by, bx - e->vx * 0.014f, by - e->vy * 0.014f, shade(e->color, 0.55f));
+    line_f(bx, by, bx - e->vx * 0.008f, by - e->vy * 0.008f, e->color);
+    fill_ellipse(bx, by, e->r, e->r, RGB32(255, 250, 230));
+}
+
+static void draw_particles(void)
+{
+    int i;
+    for (i = 0; i < MAX_PARTICLES; i++) {
+        Particle *p = &g_par[i];
+        float a;
+        if (!p->active) continue;
+        a = p->life / p->maxLife;
+        if (!in_view(p->x, p->y, 30.0f)) continue;
+        fill_ellipse_blend(TO_SX(p->x) + g_shakeX, TO_SY(p->y) + g_shakeY,
+                           p->size * (0.4f + a * 0.6f), p->size * (0.4f + a * 0.6f),
+                           p->color, a * 0.8f);
+    }
+}
+
+/* ---------- 11.4 HUD ---------- */
+
+static void hud_bar(int y, int h, float a)
+{
+    int iy, ix;
+    if (y < 0) y = 0;
+    if (y + h > WIN_H) h = WIN_H - y;
+    for (iy = y; iy < y + h; iy++)
+        for (ix = 0; ix < WIN_W; ix++)
+            blend_px(ix, iy, RGB32(6, 8, 12), a);
+}
+
+static void draw_minimap(void)
+{
+    int mw = 214, mh = 148;
+    int mx = WIN_W - mw - 18, my = 88;
+    float s = minf((float)mw / g_level->worldW, (float)mh / g_level->worldH);
+    int i;
+
+    fill_rect_blend(mx - 5, my - 5, mw + 10, mh + 10, RGB32(8, 10, 14), 0.72f);
+    fill_rect(mx, my, mw, mh, shade(g_level->floorCol, 1.25f));
+
+    for (i = 0; i < g_wallCount; i++) {
+        const Wall *w = &g_wall[i];
+        int bx = mx + (int)(w->x * s), by = my + (int)(w->y * s);
+        int bw = (int)(w->w * s), bh = (int)(w->h * s);
+        unsigned c;
+        if (bw < 1) bw = 1;
+        if (bh < 1) bh = 1;
+        switch (w->kind) {
+        case K_BUILDING: c = RGB32(120, 126, 142); break;
+        case K_TREE:     c = RGB32(44, 78, 48);    break;
+        case K_ROCK:     c = RGB32(96, 100, 104);  break;
+        case K_WATER:    c = RGB32(44, 92, 132);   break;
+        default:         c = RGB32(140, 130, 96);  break;
+        }
+        fill_rect(bx, by, bw, bh, c);
+    }
+
+    /* 视野框 */
+    fill_rect(mx + (int)(g_camX * s), my + (int)(g_camY * s),
+              maxf(2.0f, WIN_W * s), 1, RGB32(240, 240, 240));
+    fill_rect(mx + (int)(g_camX * s), my + (int)((g_camY + WIN_H) * s),
+              maxf(2.0f, WIN_W * s), 1, RGB32(240, 240, 240));
+
+    for (i = 0; i < MAX_ENTITIES; i++) {
+        Entity *e = &g_ent[i];
+        if (!e->active) continue;
+        if (e->type == T_TANK) {
+            fill_rect(mx + (int)(e->x * s) - 2, my + (int)(e->y * s) - 2, 4, 4, e->color);
+        } else if (e->type == T_PLAYER) {
+            fill_rect(mx + (int)(e->x * s) - 3, my + (int)(e->y * s) - 3, 6, 6, COLOR_PLAYER);
+        }
+    }
+
+    rect_outline(mx - 5, my - 5, mw + 10, mh + 10, RGB32(78, 88, 104));
+    draw_text(mx - 2, my - 19, "RADAR", COLOR_DIM, -1);
+}
+
+/* 左下角的玩家模块状态面板：5 个模块各一条耐久条 */
+static void draw_module_panel(void)
+{
+    Entity *p = g_player;
+    int m;
+    if (!p || !p->active) return;
+
+    for (m = 0; m < MOD_COUNT; m++) {
+        int x = 20 + m * 104;
+        float ratio = (p->modMax[m] > 0.0f) ? p->modHp[m] / p->modMax[m] : 0.0f;
+        unsigned fill, txt;
+        if (ratio <= 0.0f)     { fill = RGB32(255, 70, 70);  txt = RGB32(255, 120, 110); }
+        else if (ratio < 0.5f) { fill = RGB32(255, 190, 80); txt = RGB32(255, 214, 120); }
+        else                   { fill = RGB32(80, 200, 140); txt = COLOR_DIM; }
+        if (p->modHurt[m] > 0.0f) fill = RGB32(255, 255, 255);
+
+        draw_text(x, 60, g_modNames[m], txt, -1);
+        fill_rect(x, 85, 92, 6, RGB32(24, 28, 36));
+        fill_rect(x, 85, (int)(92.0f * clampf(ratio, 0.0f, 1.0f)), 6, fill);
+        rect_outline(x, 85, 92, 6, RGB32(90, 100, 116));
+        if (ratio <= 0.0f && p->repairT[m] > 0.0f) {
+            char buf[24];
+            sprintf(buf, "REPAIR %.1fs", p->repairT[m]);
+            draw_text(x, 94, buf, RGB32(255, 150, 110), -1);
+        }
+    }
+}
+
+static void draw_hud(void)
+{
+    char buf[160];
+    int i;
+    Entity *p = (g_player && g_player->active) ? g_player : NULL;
+
+    hud_bar(0, 114, 0.55f);
+    hud_bar(WIN_H - 40, 40, 0.55f);
+
+    /* 玩家血条 */
+    fill_rect(20, 20, 262, 16, RGB32(26, 30, 40));
+    {
+        float hr = (g_playerMaxHp > 0) ? (float)g_hp / (float)g_playerMaxHp : 0.0f;
+        fill_rect(21, 21, (int)(260.0f * clampf(hr, 0.0f, 1.0f)), 14,
+                  (hr > 0.5f) ? RGB32(90, 220, 140)
+                              : (hr > 0.25f ? RGB32(250, 200, 90) : RGB32(255, 90, 90)));
+    }
+    rect_outline(20, 20, 262, 16, COLOR_DIM);
+
+    sprintf(buf, "%d/%d", g_hp, g_playerMaxHp);
+    draw_text(292, 18, buf, COLOR_TEXT, 0);
+
+    sprintf(buf, "SCORE %d", g_score);
+    draw_text(392, 18, buf, COLOR_TEXT, 0);
+
+    sprintf(buf, "KILL %d", g_kills);
+    draw_text(524, 18, buf, COLOR_DIM, 0);
+
+    sprintf(buf, "MAP %d/%d  %s", g_levelIdx + 1, LEVEL_COUNT, g_level->name);
+    draw_text(20, 42, buf, COLOR_ACCENT, 0);
+
+    sprintf(buf, "TANK %s (%d/4)  [1-4] SWITCH",
+            g_specs[p ? p->spec : PLAYER_SPEC].name, (p ? p->spec : PLAYER_SPEC) + 1);
+    draw_text(250, 42, buf, COLOR_TEXT, 0);
+
+    sprintf(buf, "%d x %d", (int)g_level->worldW, (int)g_level->worldH);
+    draw_text(WIN_W - 316, 42, buf, COLOR_DIM, -1);
+
+    draw_text(WIN_W - 316, 18, "WASD MOVE - MOUSE AIM - FIRE", COLOR_DIM, 0);
+
+    /* 玩家 5 个模块的耐久面板 */
+    draw_module_panel();
+
+    /* 玩家最近一条模块提示（比如 TRACKS DESTROYED!） */
+    if (g_playerNoticeT > 0.0f && g_playerNotice[0]) {
+        int w = (int)strlen(g_playerNotice) * 8;
+        fill_rect_blend(WIN_W / 2 - w / 2 - 8, 120, w + 16, 20, RGB32(0, 0, 0), 0.45f);
+        draw_text(WIN_W / 2 - w / 2, 123, g_playerNotice, g_playerNoticeCol, 0);
+    }
+
+    if (g_debug) {
+        int tanks = 0, bul = 0, par = 0;
+        for (i = 0; i < MAX_ENTITIES; i++) {
+            if (!g_ent[i].active) continue;
+            if (g_ent[i].type == T_TANK) tanks++;
+            else if (g_ent[i].type == T_BULLET) bul++;
+        }
+        for (i = 0; i < MAX_PARTICLES; i++) if (g_par[i].active) par++;
+        sprintf(buf, "FPS %.1f  TANK %d/%d  BULLET %d  PARTICLE %d  WALL %d  TUFT %d  CAM %.0f,%.0f",
+                g_fps, tanks, g_enemyMax, bul, par, g_wallCount, g_tuftCount, g_camX, g_camY);
+        draw_text(20, WIN_H - 30, buf, COLOR_ACCENT, -1);
+    } else {
+        sprintf(buf, "FPS %.1f   [TAB] map   [R] reset   [1-4] vehicle   [F1] debug   [ESC] quit", g_fps);
+        draw_text(20, WIN_H - 30, buf, COLOR_DIM, 0);
+    }
+
+    draw_minimap();
+
+    /* 准星 */
+    {
+        int mx = g_mouseX, my = g_mouseY;
+        line(mx - 11, my, mx - 4, my, COLOR_ACCENT);
+        line(mx + 4, my, mx + 11, my, COLOR_ACCENT);
+        line(mx, my - 11, mx, my - 4, COLOR_ACCENT);
+        line(mx, my + 4, mx, my + 11, COLOR_ACCENT);
+    }
+
+    if (g_state == 1) {
+        fill_rect_blend(0, 0, WIN_W, WIN_H, RGB32(0, 0, 0), 0.62f);
+        draw_text(WIN_W / 2 - 104, WIN_H / 2 - 60, "GAME OVER", RGB32(255, 90, 90), 1);
+        sprintf(buf, "SCORE %d   KILL %d", g_score, g_kills);
+        draw_text(WIN_W / 2 - 90, WIN_H / 2 + 6, buf, COLOR_TEXT, 0);
+        draw_text(WIN_W / 2 - 150, WIN_H / 2 + 42, "press R to restart  /  TAB to change map", COLOR_DIM, 0);
+    }
+}
+
+static void render(void)
+{
+    int i;
+
+    draw_ground();
+    draw_walls();
+    draw_wrecks();
+    draw_particles();
+
+    for (i = 0; i < MAX_ENTITIES; i++) {
+        Entity *e = &g_ent[i];
+        if (!e->active || e->type != T_TANK) continue;
+        if (!in_view(e->x, e->y, 80.0f)) continue;
+        draw_tank_body(e, &g_shape[e->spec], g_specs[e->spec].body, g_specs[e->spec].trim, 1.0f);
+        draw_tank_hp(e, &g_shape[e->spec]);
+        draw_tank_notice(e);
+    }
+    for (i = 0; i < MAX_ENTITIES; i++) {
+        Entity *e = &g_ent[i];
+        if (!e->active || e->type != T_BULLET) continue;
+        draw_bullet(e);
+    }
+    if (g_player && g_player->active) {
+        draw_tank_body(g_player, &g_shape[g_player->spec], COLOR_PLAYER, RGB32(16, 50, 76), 1.0f);
+        draw_tank_hp(g_player, &g_shape[g_player->spec]);
+    }
+
+    if (g_flash > 0.0f) {
+        int y;
+        for (y = 0; y < WIN_H; y++)
+            for (i = 0; i < WIN_W; i++)
+                blend_px(i, y, RGB32(255, 255, 255), g_flash * 0.22f);
+    }
+
+    draw_hud();
+}
+
+/* =========================== 12. 帧驱动 ================================== */
+
+/* 热键必须每显示帧处理一次（逻辑步不一定每帧都走） */
+static void handle_hotkeys(void)
+{
+    if (key_pressed('R')) reset_game();
+    if (key_pressed(VK_F1)) g_debug = !g_debug;
+    if (key_pressed(VK_TAB)) {
+        g_levelIdx = (g_levelIdx + 1) % LEVEL_COUNT;
+        reset_game();
+    }
+    /* 1/2/3/4 切换玩家载具：轻 / 中 / 重 / 狙 */
+    if (key_pressed('1')) player_switch_vehicle(0);
+    if (key_pressed('2')) player_switch_vehicle(1);
+    if (key_pressed('3')) player_switch_vehicle(2);
+    if (key_pressed('4')) player_switch_vehicle(3);
+}
+
+static void engine_frame(float dt)
+{
+    if (g_state == 0) update_all(dt);
+    else {
+        g_time += dt;
+        par_update(dt);
+        camera_update(dt);
+    }
+    render();
+}
+
+/* =========================== 13. 自检 ==================================== */
+
+#ifdef SELFTEST
+
+static void save_bmp(const char *path)
+{
+    FILE *f = fopen(path, "wb");
+    unsigned char hdr[54];
+    int rowBytes = WIN_W * 4;
+    int imgSize  = rowBytes * WIN_H;
+    if (!f) return;
+
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 'B'; hdr[1] = 'M';
+    *(int *)(hdr + 2)  = 54 + imgSize;
+    *(int *)(hdr + 10) = 54;
+    *(int *)(hdr + 14) = 40;
+    *(int *)(hdr + 18) = WIN_W;
+    *(int *)(hdr + 22) = -WIN_H;
+    *(short *)(hdr + 26) = 1;
+    *(short *)(hdr + 28) = 32;
+    *(int *)(hdr + 34) = imgSize;
+
+    fwrite(hdr, 1, sizeof(hdr), f);
+    fwrite(g_fb, 1, (size_t)imgSize, f);
+    fclose(f);
+}
+
+static int check_invariants(const char *tag)
+{
+    int i, bad = 0, oob = 0, nan = 0;
+    for (i = 0; i < MAX_ENTITIES; i++) {
+        Entity *e = &g_ent[i];
+        if (!e->active) continue;
+        if (e->type == T_BULLET) continue;
+        if (e->x != e->x || e->y != e->y) nan++;
+        if (point_in_wall(e->x, e->y)) bad++;
+        if (e->x < e->r - 0.5f || e->x > g_level->worldW - e->r + 0.5f ||
+            e->y < e->r - 0.5f || e->y > g_level->worldH - e->r + 0.5f) oob++;
+    }
+    printf("  [%s] 卡在墙里: %d   跑出世界: %d   NaN: %d   (都必须为 0)\n", tag, bad, oob, nan);
+    return (bad == 0 && oob == 0 && nan == 0);
+}
+
+static void run_frames(int frames, int aimAndFire)
+{
+    int i;
+    for (i = 0; i < frames; i++) {
+        if (aimAndFire && g_player && g_player->active) {
+            Entity *aim = NULL;
+            int k;
+            float best = 1e9f;
+            for (k = 0; k < MAX_ENTITIES; k++) {
+                Entity *t = &g_ent[k];
+                float d;
+                if (!t->active || t->type != T_TANK) continue;
+                d = lenf(t->x - g_player->x, t->y - g_player->y);
+                if (d < best) { best = d; aim = t; }
+            }
+            if (aim) {
+                g_mouseX = (int)(aim->x - g_camX);
+                g_mouseY = (int)(aim->y - g_camY);
+            }
+            if (i % 8 == 0) { g_mouseDown = 1; g_mousePrev = 0; }
+            else            { g_mousePrev = g_mouseDown; g_mouseDown = 0; }
+        }
+        g_fps = 60.0f;
+        handle_hotkeys();
+        engine_frame(FIXED_DT);
+    }
+}
+
+int main(void)
+{
+    WNDCLASSA wc;
+    HWND hwnd;
+    int ok = 1;
+    int lv;
+
+    SetProcessDPIAware();
+    memset(&wc, 0, sizeof(wc));
+    wc.style         = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc   = WndProc;
+    wc.hInstance     = GetModuleHandleA(NULL);
+    wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
+    wc.lpszClassName = "MiniEngineSelfTest";
+    if (!RegisterClassA(&wc)) { printf("RegisterClass failed\n"); return 1; }
+
+    hwnd = CreateWindowExA(0, wc.lpszClassName, "selftest", WS_POPUP,
+                           0, 0, WIN_W, WIN_H, NULL, NULL, wc.hInstance, NULL);
+    if (!hwnd) { printf("CreateWindow failed\n"); return 1; }
+    g_hwnd = hwnd;
+
+    if (!render_init(hwnd)) { printf("render init failed\n"); return 1; }
+
+    srand(2026);
+    g_qpcFreqInv = 1.0;
+    g_mouseX = WIN_W / 2;
+    g_mouseY = WIN_H / 2;
+
+    for (lv = 0; lv < LEVEL_COUNT; lv++) {
+        char name[64];
+        g_levelIdx = lv;
+        reset_game();
+        printf("SELFTEST map %d : %s  (world %.0f x %.0f, walls %d, tufts %d)\n",
+               lv + 1, g_level->name, g_level->worldW, g_level->worldH, g_wallCount, g_tuftCount);
+        ok = check_invariants("reset") && ok;
+        run_frames(420, 1);
+        printf("  score=%d kills=%d hp=%d entities=%d\n", g_score, g_kills, g_hp, g_entCount);
+        ok = check_invariants("run") && ok;
+        /* 截图前把闪白/震屏清掉，不然整屏都偏白、也没法统计背景像素 */
+        g_flash = 0.0f;
+        g_shake = 0.0f;
+        g_shakeX = g_shakeY = 0.0f;
+        render();
+        sprintf(name, "selftest_map%d.bmp", lv + 1);
+        save_bmp(name);
+        {
+            int k, nonBg = 0;
+            for (k = 0; k < WIN_W * WIN_H; k++) if (g_fb[k] != g_level->floorCol) nonBg++;
+            printf("  非背景像素: %d (%.1f%%)\n", nonBg,
+                   100.0 * (double)nonBg / (double)(WIN_W * WIN_H));
+        }
+    }
+
+    /* 反复切地图，检查泄漏 */
+    {
+        int k;
+        for (k = 0; k < 18; k++) {
+            g_levelIdx = (g_levelIdx + 1) % LEVEL_COUNT;
+            reset_game();
+            run_frames(5, 0);
+        }
+        printf("切地图 18 次后: entities=%d walls=%d tufts=%d (应 <= %d/%d/%d)\n",
+               g_entCount, g_wallCount, g_tuftCount, MAX_ENTITIES, MAX_WALLS, MAX_TUFT);
+        if (g_entCount > MAX_ENTITIES || g_wallCount > MAX_WALLS || g_tuftCount > MAX_TUFT) ok = 0;
+        ok = check_invariants("switch") && ok;
+    }
+
+    /* 摄像机夹取检查：镜头绝不能露出世界外面 */
+    {
+        int k, camBad = 0;
+        for (k = 0; k < 60; k++) {
+            g_mouseX = (k * 37) % WIN_W;
+            g_mouseY = (k * 53) % WIN_H;
+            engine_frame(FIXED_DT);
+            if (g_camX < -0.5f || g_camY < -0.5f) camBad++;
+            if (g_camX > g_level->worldW - WIN_W + 0.5f) camBad++;
+            if (g_camY > g_level->worldH - WIN_H + 0.5f) camBad++;
+        }
+        printf("摄像机越界次数: %d (必须为 0)\n", camBad);
+        if (camBad) ok = 0;
+    }
+
+    /* ---- 4.0 新机制专项自检：模块化 + 弹药架殉爆 + 只刷 2 辆 + 换车 ---- */
+    {
+        int k, alive, maxAlive = 0, spec;
+        Entity *t = NULL;
+
+        g_levelIdx = 0;
+        reset_game();
+
+        /* (1) 开局正好 2 辆敌车 */
+        alive = 0;
+        for (k = 0; k < MAX_ENTITIES; k++)
+            if (g_ent[k].active && g_ent[k].type == T_TANK) alive++;
+        printf("开局敌车数量: %d (必须 = %d)\n", alive, MAX_ENEMIES);
+        if (alive != MAX_ENEMIES) ok = 0;
+
+        /* (2) 打爆一辆的弹药架：必须殉爆秒杀；之后补刷回 2 辆，全程不超过 2 辆 */
+        for (k = 0; k < MAX_ENTITIES; k++)
+            if (g_ent[k].active && g_ent[k].type == T_TANK) { t = &g_ent[k]; break; }
+        if (!t) { ok = 0; printf("找不到敌车!\n"); }
+        else {
+            int killsBefore = g_kills;
+            float scoreBefore = (float)g_score;
+            module_break(t, MOD_AMMO);
+            printf("弹药架殉爆: 目标存活=%d 击杀+%d 分数+%.0f\n",
+                   t->active, g_kills - killsBefore, (float)g_score - scoreBefore);
+            if (t->active || g_kills != killsBefore + 1) ok = 0;
+        }
+        /* 玩家在这 600 帧里不会死：血量临时拉满，只测刷怪数量 */
+        g_hp = 100000; g_playerMaxHp = 100000;
+        if (g_player) { g_player->hp = 100000; g_player->maxHp = 100000; }
+        for (k = 0; k < 600; k++) {
+            int j, a = 0;
+            engine_frame(FIXED_DT);
+            for (j = 0; j < MAX_ENTITIES; j++)
+                if (g_ent[j].active && g_ent[j].type == T_TANK) a++;
+            if (a > maxAlive) maxAlive = a;
+        }
+        alive = 0;
+        for (k = 0; k < MAX_ENTITIES; k++)
+            if (g_ent[k].active && g_ent[k].type == T_TANK) alive++;
+        printf("殉爆后 600 帧: 最大同时敌车=%d (必须 <= %d), 当前敌车=%d (必须 = %d)\n",
+               maxAlive, MAX_ENEMIES, alive, MAX_ENEMIES);
+        if (maxAlive > MAX_ENEMIES || alive != MAX_ENEMIES) ok = 0;
+
+        /* (3) 普通模块损坏效果：履带/发动机减速、火炮损坏、7 秒后抢修 */
+        reset_game();
+        t = NULL;
+        for (k = 0; k < MAX_ENTITIES; k++)
+            if (g_ent[k].active && g_ent[k].type == T_TANK) { t = &g_ent[k]; break; }
+        if (t) {
+            t->modHp[MOD_TRACKS] = 0.0f; t->repairT[MOD_TRACKS] = MOD_REPAIR_TIME;
+            t->modHp[MOD_ENGINE] = 0.0f; t->repairT[MOD_ENGINE] = MOD_REPAIR_TIME;
+            printf("履带+发动机损坏后速度倍率: %.2f (应 = 0.18)\n", tank_speed_mul(t));
+            if (fabsf(tank_speed_mul(t) - 0.18f) > 0.001f) ok = 0;
+            t->modHp[MOD_TRACKS] = t->modMax[MOD_TRACKS];
+            t->modHp[MOD_ENGINE] = t->modMax[MOD_ENGINE];
+            t->modHp[MOD_GUN] = 0.0f; t->repairT[MOD_GUN] = MOD_REPAIR_TIME;
+            if (mod_ok(t, MOD_GUN)) ok = 0;
+            modules_update(t, MOD_REPAIR_TIME + 0.1f);
+            printf("火炮损坏 %.0fs 后抢修: 耐久 %.1f/%.1f (应恢复到一半)\n",
+                   MOD_REPAIR_TIME, t->modHp[MOD_GUN], t->modMax[MOD_GUN]);
+            if (t->modHp[MOD_GUN] < t->modMax[MOD_GUN] * 0.49f) ok = 0;
+        } else ok = 0;
+
+        /* (4) 玩家换车：4 种载具都能切，血量百分比保留，外形半径跟着换 */
+        reset_game();
+        if (g_player) {
+            g_hp = g_playerMaxHp / 2;
+            g_player->hp = g_hp;
+            for (spec = 0; spec < 4; spec++) {
+                float ratioBefore = (float)g_hp / (float)g_playerMaxHp;
+                player_switch_vehicle(spec);
+                printf("切到载具 %d %s: hp=%d/%d spec=%d r=%.0f\n",
+                       spec + 1, g_specs[spec].name, g_hp, g_playerMaxHp,
+                       g_player->spec, g_player->r);
+                if (g_player->spec != spec) ok = 0;
+                if (g_playerMaxHp != (int)g_playerSpecs[spec].hp) ok = 0;
+                if (fabsf((float)g_hp / (float)g_playerMaxHp - ratioBefore) > 0.03f) ok = 0;
+                if (g_player->r != g_specs[spec].radius) ok = 0;
+            }
+        } else ok = 0;
+
+        /* (5) 拍一张带模块损伤状态的验证图（看 HUD 面板和头顶提示） */
+        reset_game();
+        if (g_player) {
+            g_player->modHp[MOD_TRACKS] = 0.0f;
+            g_player->repairT[MOD_TRACKS] = 4.2f;
+            g_player->modHp[MOD_GUN] = g_player->modMax[MOD_GUN] * 0.2f;
+            g_player->modHp[MOD_AMMO] = g_player->modMax[MOD_AMMO] * 0.6f;
+            module_notice(g_player, "TRACKS DESTROYED!", RGB32(255, 110, 90));
+            g_playerNoticeT = 1.5f;
+        }
+        for (k = 0; k < MAX_ENTITIES; k++) {
+            Entity *en = &g_ent[k];
+            if (en->active && en->type == T_TANK) {
+                en->modHp[MOD_ENGINE] = en->modMax[MOD_ENGINE] * 0.4f;
+                en->modHp[MOD_TURRET] = 0.0f;
+                en->repairT[MOD_TURRET] = 5.0f;
+                snprintf(en->notice, sizeof(en->notice), "TURRET DESTROYED!");
+                en->noticeT = 1.5f;
+                en->noticeCol = RGB32(255, 110, 90);
+                break;
+            }
+        }
+        g_flash = 0.0f;
+        g_shake = 0.0f;
+        g_shakeX = g_shakeY = 0.0f;
+        render();
+        save_bmp("selftest_modules.bmp");
+
+        reset_game();
+    }
+
+    printf("%s\n", ok ? "SELFTEST OK" : "SELFTEST FAILED");
+
+    render_shutdown();
+    DestroyWindow(hwnd);
+    return ok ? 0 : 1;
+}
+
+#else  /* ======================= 正常游戏入口 ================================ */
+
+int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow)
+{
+    WNDCLASSA wc;
+    MSG msg;
+    double prev, acc = 0.0;
+    LARGE_INTEGER freq;
+
+    (void)hPrev; (void)lpCmd;
+
+    SetProcessDPIAware();
+    timeBeginPeriod(1);
+
+    QueryPerformanceFrequency(&freq);
+    g_qpcFreqInv = 1.0 / (double)freq.QuadPart;
+
+    memset(&wc, 0, sizeof(wc));
+    wc.style         = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc   = WndProc;
+    wc.hInstance     = hInst;
+    wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
+    wc.lpszClassName = "MiniEngine3";
+    if (!RegisterClassA(&wc)) return 1;
+
+    {
+        DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        RECT rc = { 0, 0, WIN_W, WIN_H };
+        AdjustWindowRect(&rc, style, FALSE);
+        g_hwnd = CreateWindowExA(0, wc.lpszClassName,
+                                 "MiniEngine 4.0 - modular tanks (2 enemies, 1-4 switch)",
+                                 style, CW_USEDEFAULT, CW_USEDEFAULT,
+                                 rc.right - rc.left, rc.bottom - rc.top,
+                                 NULL, NULL, hInst, NULL);
+    }
+    if (!g_hwnd) return 1;
+
+    if (!render_init(g_hwnd)) return 1;
+
+    ShowWindow(g_hwnd, nShow);
+    UpdateWindow(g_hwnd);
+    SetForegroundWindow(g_hwnd);
+
+    srand((unsigned)time(NULL));
+    g_levelIdx = 0;
+    reset_game();
+
+    prev = now_sec();
+
+    while (g_running) {
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) { g_running = 0; break; }
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        if (!g_running) break;
+
+        input_poll();
+        if (key_pressed(VK_ESCAPE)) break;
+        handle_hotkeys();
+
+        {
+            double t = now_sec();
+            float  dt = (float)(t - prev);
+            int    steps = 0;
+            prev = t;
+            if (dt > 0.25f) dt = 0.25f;
+            g_fps = lerpf(g_fps, (dt > 0.0f) ? (1.0f / dt) : 60.0f, 0.15f);
+
+            acc += dt;
+            while (acc >= FIXED_DT && steps < MAX_STEPS_PER_FRAME) {
+                engine_frame(FIXED_DT);
+                acc -= FIXED_DT;
+                steps++;
+            }
+            if (steps == MAX_STEPS_PER_FRAME) acc = 0.0f;
+            if (steps == 0) render();
+        }
+
+        present();
+
+        {
+            double t2 = now_sec();
+            while (t2 - prev < 1.0 / 144.0) {
+                Sleep(1);
+                t2 = now_sec();
+            }
+        }
+    }
+
+    render_shutdown();
+    if (g_hwnd) DestroyWindow(g_hwnd);
+    timeEndPeriod(1);
+    return 0;
+}
+
+#endif
