@@ -45,5 +45,5 @@ if errorlevel 1 (
 
 echo.
 echo All good. Double click game_engine.exe to play.
-echo Selftest screenshots saved as selftest_*.bmp (menu, 2p, fx, air, support, ally, online, online_host, online_game, map1..5, vehicles, modules)
+echo Selftest screenshots saved as selftest_*.bmp (menu, 2p, fx, air, support, ally, garage, online, online_host, online_game, map1..9, vehicles, modules)
 pause
