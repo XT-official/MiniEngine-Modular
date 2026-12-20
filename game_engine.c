@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include <math.h>
 #include <time.h>
 
@@ -45,6 +46,8 @@
 #define MAX_TUFT         560
 #define FIXED_DT         (1.0f / 60.0f)
 #define MAX_STEPS_PER_FRAME 5
+#define MAX_PLAYERS      2          /* 双人模式：最多 2 个玩家 */
+#define VEHICLE_COUNT    5          /* 轻型、中型、重型、狙击、步战车 */
 
 #define PI_F             3.14159265f
 
@@ -54,10 +57,18 @@
 #define PLAYER_HP        200
 
 #define COLOR_ACCENT     RGB32(80, 220, 200)
-#define COLOR_PLAYER     RGB32(96, 196, 236)
+#define COLOR_PLAYER     RGB32(96, 196, 236)   /* P1：蓝色 */
+#define COLOR_PLAYER2    RGB32(255, 170, 70)   /* P2：橙黄色 */
 #define COLOR_BULLET     RGB32(255, 230, 120)
 #define COLOR_TEXT       RGB32(230, 238, 250)
 #define COLOR_DIM        RGB32(140, 152, 170)
+
+/* 主菜单两个选项按钮的位置（输入和绘制共用） */
+#define MENU_BX          (WIN_W / 2 - 260)
+#define MENU_BW          520
+#define MENU_BH          84
+#define MENU_Y1          286
+#define MENU_Y2          398
 
 /* =========================== 1. 工具函数 ================================= */
 
@@ -128,6 +139,9 @@ static int       g_running = 1;
 static HFONT     g_fontSmall;
 static HFONT     g_fontBig;
 static HFONT     g_fontTiny;
+static HFONT     g_fontCNBig;      /* 主菜单中文字体（微软雅黑，宽字符绘制） */
+static HFONT     g_fontCNMed;
+static HFONT     g_fontCNSmall;
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -163,6 +177,15 @@ static HFONT make_font(int size)
                        "Consolas");
 }
 
+/* 宽字符字体：给主菜单里中文用（TextOutA 写 UTF-8 中文会乱码，必须走 TextOutW） */
+static HFONT make_font_w(int size, const wchar_t *face)
+{
+    return CreateFontW(size, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                       ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS,
+                       face);
+}
+
 static int render_init(HWND hwnd)
 {
     HDC screen = GetDC(hwnd);
@@ -190,6 +213,9 @@ static int render_init(HWND hwnd)
     g_fontSmall = make_font(16);
     g_fontBig   = make_font(28);
     g_fontTiny  = make_font(12);
+    g_fontCNBig   = make_font_w(34, L"Microsoft YaHei");
+    g_fontCNMed   = make_font_w(24, L"Microsoft YaHei");
+    g_fontCNSmall = make_font_w(16, L"Microsoft YaHei");
 
     SetBkMode(g_memDC, TRANSPARENT);
     ReleaseDC(hwnd, screen);
@@ -201,9 +227,13 @@ static void render_shutdown(void)
     if (g_fontSmall) DeleteObject(g_fontSmall);
     if (g_fontBig)   DeleteObject(g_fontBig);
     if (g_fontTiny)  DeleteObject(g_fontTiny);
+    if (g_fontCNBig)   DeleteObject(g_fontCNBig);
+    if (g_fontCNMed)   DeleteObject(g_fontCNMed);
+    if (g_fontCNSmall) DeleteObject(g_fontCNSmall);
     if (g_bitmap)    DeleteObject(g_bitmap);
     if (g_memDC)     DeleteDC(g_memDC);
     g_fontSmall = g_fontBig = g_fontTiny = NULL;
+    g_fontCNBig = g_fontCNMed = g_fontCNSmall = NULL;
     g_bitmap = NULL;
     g_memDC  = NULL;
     g_fb     = NULL;
@@ -476,6 +506,15 @@ static void draw_text(int x, int y, const char *s, unsigned c, int big)
     TextOutA(g_memDC, x, y, s, (int)strlen(s));
 }
 
+/* 宽字符文字（中文菜单用）：big > 0 大字，big == 0 中字，big < 0 小字 */
+static void draw_text_w(int x, int y, const wchar_t *s, unsigned c, int big)
+{
+    if (!g_memDC) return;
+    SelectObject(g_memDC, big > 0 ? g_fontCNBig : (big == 0 ? g_fontCNMed : g_fontCNSmall));
+    SetTextColor(g_memDC, RGB((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF));
+    TextOutW(g_memDC, x, y, s, (int)wcslen(s));
+}
+
 /* =========================== 6. 实体系统 ================================= */
 
 typedef struct Entity Entity;
@@ -511,7 +550,8 @@ struct Entity {
     UpdateFn  update;
 
     int       team;          /* 0 = 玩家，1 = 敌方 */
-    int       spec;          /* 坦克型号 0..3 */
+    int       pid;           /* 玩家编号：0 = P1，1 = P2（敌人不用） */
+    int       spec;          /* 坦克型号 0..4 */
     float     damage;
     float     hurt;
     float     aim;           /* 炮塔朝向 */
@@ -836,7 +876,11 @@ typedef struct { float x, y, h; float phase; unsigned col; } Tuft;
 static Tuft g_tuft[MAX_TUFT];
 static int  g_tuftCount;
 
-static Entity *g_player;
+static Entity *g_players[MAX_PLAYERS];   /* 0 = P1，1 = P2（单人模式只有 P1） */
+static Entity *g_player;                 /* 指向 P1，很多地方当"第一玩家"用 */
+static int     g_numPlayers = 1;         /* 1 = 单机，2 = 双人 */
+static int     g_menu = 1;               /* 1 = 正在显示主菜单 */
+static int     g_menuSel = 0;            /* 主菜单选中的选项：0 单机，1 双人 */
 
 /* ---------- 8.1 圆的碰撞 ---------- */
 
@@ -962,13 +1006,19 @@ static void find_spot(float *px, float *py, float r, float minFromPlayer)
     for (i = 0; i < 500; i++) {
         float x = randf_range(60.0f, maxX);
         float y = randf_range(60.0f, g_level->worldH - 60.0f);
-        float d;
+        int k, anyP = 0, tooClose = 0, nearEnough = 0;
         if (!spot_free(x, y, r)) continue;
-        if (g_player && g_player->active) {
-            d = lenf(x - g_player->x, y - g_player->y);
-            if (d < minFromPlayer) continue;      /* 别贴脸出生 */
-            if (d > 1500.0f) continue;            /* 也别老远出生，跑半天才遇敌 */
+        for (k = 0; k < MAX_PLAYERS; k++) {
+            Entity *p = g_players[k];
+            float d;
+            if (!p || !p->active) continue;
+            anyP = 1;
+            d = lenf(x - p->x, y - p->y);
+            if (d < minFromPlayer) { tooClose = 1; break; }   /* 别贴脸出生 */
+            if (d <= 1500.0f) nearEnough = 1;                 /* 至少离一个玩家不太远 */
         }
+        if (tooClose) continue;
+        if (anyP && !nearEnough) continue;
         *px = x;
         *py = y;
         return;
@@ -1062,7 +1112,7 @@ static void build_world(void)
 
 /* =========================== 9. 游戏状态 ================================= */
 
-/* 四型坦克：外形尺寸、速度、装甲、射速、射程、威力全都不一样 */
+/* 五型坦克：外形尺寸、速度、装甲、射速、射程、威力全都不一样 */
 typedef struct {
     const char *name;
     float       hp;
@@ -1078,7 +1128,7 @@ typedef struct {
     unsigned    trim;
 } TankSpec;
 
-static const TankSpec g_specs[4] = {
+static const TankSpec g_specs[VEHICLE_COUNT] = {
     /* 0 轻型 LIGHT：跑最快、皮最薄、炮小而快，喜欢贴上来绕圈 */
     { "LIGHT",    75.0f, 21.0f, 255.0f, 190.0f, 380.0f, 1.1f, 470.0f,  7.0f,  60,
       RGB32(128, 200, 96), RGB32(40, 84, 48) },
@@ -1091,6 +1141,9 @@ static const TankSpec g_specs[4] = {
     /* 3 狙击 SNIPER：血最少，射程最远，弹速极快，喜欢远远吊着打 */
     { "SNIPER",   70.0f, 23.0f, 138.0f, 580.0f, 850.0f, 3.5f, 980.0f, 32.0f, 150,
       RGB32(214, 96, 168), RGB32(96, 28, 74) },
+    /* 4 步战车 IFV：小口径机炮连发，跑得快，单发伤害低，靠泼子弹吃饭 */
+    { "IFV",      95.0f, 24.0f, 215.0f, 260.0f, 420.0f, 0.35f, 820.0f,  5.0f, 120,
+      RGB32(196, 112, 70), RGB32(88, 46, 26) },
 };
 
 /* 坦克外形尺寸（从 11.3 挪上来，模块命中判定也要用它） */
@@ -1103,14 +1156,15 @@ typedef struct {
     float trackW;    /* 履带宽度 */
 } TankShape;
 
-static const TankShape g_shape[4] = {
+static const TankShape g_shape[VEHICLE_COUNT] = {
     { 17.5f, 24.0f, 10.0f, 30.0f, 5.6f, 9.0f },   /* LIGHT：小巧敏捷 */
     { 23.0f, 31.0f, 13.5f, 40.0f, 7.6f, 11.0f },   /* MEDIUM：标准 */
     { 31.0f, 38.0f, 18.5f, 44.0f, 11.0f, 13.6f },  /* HEAVY：又宽又厚 */
     { 19.0f, 32.0f, 11.0f, 64.0f, 5.2f, 8.4f },   /* SNIPER：一根长炮 */
+    { 21.0f, 28.0f, 10.5f, 34.0f, 4.2f, 9.6f },   /* IFV：车体略小，细机炮管 */
 };
 
-/* 玩家可切换的 4 种载具：血/速度/单发伤害/装填/弹速 各不相同 */
+/* 玩家可切换的 5 种载具：血/速度/单发伤害/装填/弹速 各不相同 */
 typedef struct {
     float hp;
     float speed;
@@ -1119,7 +1173,7 @@ typedef struct {
     float bulletSpeed;
 } PlayerSpec;
 
-static const PlayerSpec g_playerSpecs[4] = {
+static const PlayerSpec g_playerSpecs[VEHICLE_COUNT] = {
     /* 0 轻型：血少，跑得飞快，速射小炮 */
     { 110.0f, 255.0f,  10.0f, 0.45f,  760.0f },
     /* 1 中型：均衡型，和 3.0 的玩家手感最接近（默认） */
@@ -1128,14 +1182,20 @@ static const PlayerSpec g_playerSpecs[4] = {
     { 340.0f, 110.0f,  38.0f, 0.90f,  720.0f },
     /* 3 狙击：脆皮，弹速极快，一炮半条命 */
     { 120.0f, 150.0f,  55.0f, 1.40f, 1200.0f },
+    /* 4 步战车 IFV：按住开火键机炮连发，单发伤害低，射速极快 */
+    { 150.0f, 230.0f,   8.0f, 0.14f,  860.0f },
 };
 
-#define PLAYER_SPEC     1
+#define PLAYER_SPEC     1       /* 单人默认：中型 */
+#define IFV_SPEC        4       /* 双人模式 P2 默认：步战车 */
 
 static int     g_score;
 static int     g_kills;
-static int     g_hp;
-static int     g_playerMaxHp = 200;
+static int     g_pHp[MAX_PLAYERS];           /* 每个玩家的血量 */
+static int     g_pMaxHp[MAX_PLAYERS];        /* 每个玩家的最大血量 */
+static char    g_pNotice[MAX_PLAYERS][48];   /* 每个玩家最近一条模块提示 */
+static float   g_pNoticeT[MAX_PLAYERS];
+static unsigned g_pNoticeCol[MAX_PLAYERS];
 static int     g_state;          /* 0=游戏中 1=结束 */
 static float   g_aim;
 static float   g_flash;
@@ -1145,14 +1205,12 @@ static int     g_debug;
 static float   g_fps;
 static int     g_enemyMax;
 static int     g_spawnSeq;
-static char    g_playerNotice[48];   /* 玩家最近一条模块提示（显示在 HUD 上） */
-static float   g_playerNoticeT;
-static unsigned g_playerNoticeCol;
 
 static void reset_game(void);
 static void upd_bullet(Entity *e, float dt);
 static void upd_tank(Entity *e, float dt);
 static void player_switch_vehicle(int spec);
+static void render_menu(void);
 
 /* ---------- 9.0 残骸 ---------- */
 
@@ -1210,7 +1268,7 @@ static void explode(float x, float y, unsigned color, int n, float speed, float 
 static const char *g_modNames[MOD_COUNT] = { "ENGINE", "TRACKS", "GUN", "TURRET", "AMMO RACK" };
 
 static void destroy_tank_scored(Entity *t, int detonated);
-static void player_die(void);
+static void player_die(Entity *p);
 
 /* 按车型血量给 5 个模块分配耐久：车越重，模块越结实（弹药架最脆） */
 static void modules_init(Entity *e, float baseHp)
@@ -1247,9 +1305,10 @@ static float tank_speed_mul(const Entity *e)
 static void module_notice(Entity *e, const char *txt, unsigned col)
 {
     if (e->type == T_PLAYER) {
-        snprintf(g_playerNotice, sizeof(g_playerNotice), "%.47s", txt);
-        g_playerNoticeT = 2.0f;
-        g_playerNoticeCol = col;
+        int pid = (e->pid >= 0 && e->pid < MAX_PLAYERS) ? e->pid : 0;
+        snprintf(g_pNotice[pid], sizeof(g_pNotice[pid]), "%.47s", txt);
+        g_pNoticeT[pid] = 2.0f;
+        g_pNoticeCol[pid] = col;
     } else {
         snprintf(e->notice, sizeof(e->notice), "%.31s", txt);
         e->noticeT = 1.6f;
@@ -1301,8 +1360,9 @@ static void module_break(Entity *t, int m)
         explode(t->x, t->y, RGB32(255, 170, 70), 70, 640.0f, 15.0f);
         explode(t->x, t->y, RGB32(255, 240, 200), 36, 500.0f, 10.0f);
         if (t->type == T_PLAYER) {
-            g_hp = 0;
-            player_die();
+            int pid = (t->pid >= 0 && t->pid < MAX_PLAYERS) ? t->pid : 0;
+            g_pHp[pid] = 0;
+            player_die(t);
         } else {
             destroy_tank_scored(t, 1);
         }
@@ -1372,16 +1432,29 @@ static void modules_update(Entity *e, float dt)
 static void upd_player(Entity *e, float dt)
 {
     const PlayerSpec *ps = &g_playerSpecs[e->spec];
+    int pid = (e->pid == 1) ? 1 : 0;
     float ax = 0.0f, ay = 0.0f, l, spd;
+    int fireHeld = 0;
 
     if (e->hurt > 0.0f) e->hurt -= dt;
     if (e->muzzle > 0.0f) e->muzzle -= dt;
     modules_update(e, dt);
 
-    if (key_down('A') || key_down(VK_LEFT))  ax -= 1.0f;
-    if (key_down('D') || key_down(VK_RIGHT)) ax += 1.0f;
-    if (key_down('W') || key_down(VK_UP))    ay -= 1.0f;
-    if (key_down('S') || key_down(VK_DOWN))  ay += 1.0f;
+    /* 两个玩家的按键互不抢：
+     *   P1：W A S D 移动，鼠标瞄准，鼠标左键 / 空格 开火
+     *   P2：↑ ↓ ← → 移动（炮塔跟着移动方向转），回车 开火
+     * 单人模式下方向键也归 P1 用（和原版一样） */
+    if (pid == 0) {
+        if (key_down('A') || (g_numPlayers < 2 && key_down(VK_LEFT)))  ax -= 1.0f;
+        if (key_down('D') || (g_numPlayers < 2 && key_down(VK_RIGHT))) ax += 1.0f;
+        if (key_down('W') || (g_numPlayers < 2 && key_down(VK_UP)))    ay -= 1.0f;
+        if (key_down('S') || (g_numPlayers < 2 && key_down(VK_DOWN)))  ay += 1.0f;
+    } else {
+        if (key_down(VK_LEFT))  ax -= 1.0f;
+        if (key_down(VK_RIGHT)) ax += 1.0f;
+        if (key_down(VK_UP))    ay -= 1.0f;
+        if (key_down(VK_DOWN))  ay += 1.0f;
+    }
 
     l = lenf(ax, ay);
     if (l > 0.0f) { ax /= l; ay /= l; }
@@ -1413,11 +1486,22 @@ static void upd_player(Entity *e, float dt)
     if (spd > 30.0f)
         e->heading = angle_lerp(e->heading, atan2f(e->vy, e->vx), clampf(dt * 8.0f, 0.0f, 1.0f));
 
-    /* 炮塔对着鼠标（转成世界坐标）：正常很跟手，炮塔座圈坏了就慢慢蹭 */
-    g_aim = atan2f(((float)g_mouseY + g_camY) - e->y,
-                   ((float)g_mouseX + g_camX) - e->x);
-    e->aim = angle_lerp(e->aim, g_aim,
-                        clampf(dt * (mod_ok(e, MOD_TURRET) ? 24.0f : 2.2f), 0.0f, 1.0f));
+    /* 炮塔：P1 跟鼠标（很跟手）；P2 跟着移动方向转（停下就保持方向）。
+     * 炮塔座圈坏了就转得极慢 */
+    if (pid == 0) {
+        g_aim = atan2f(((float)g_mouseY + g_camY) - e->y,
+                       ((float)g_mouseX + g_camX) - e->x);
+        e->aim = angle_lerp(e->aim, g_aim,
+                            clampf(dt * (mod_ok(e, MOD_TURRET) ? 24.0f : 2.2f), 0.0f, 1.0f));
+        fireHeld = g_mouseDown || key_down(VK_SPACE);
+    } else {
+        if (l > 0.0f) {
+            float moveDir = atan2f(ay, ax);
+            e->aim = angle_lerp(e->aim, moveDir,
+                                clampf(dt * (mod_ok(e, MOD_TURRET) ? 14.0f : 2.2f), 0.0f, 1.0f));
+        }
+        fireHeld = key_down(VK_RETURN);
+    }
 
     /* 履带扬尘 */
     if (spd > 90.0f) {
@@ -1436,7 +1520,7 @@ static void upd_player(Entity *e, float dt)
     }
 
     if (e->cooldown > 0.0f) e->cooldown -= dt;
-    if ((mouse_pressed() || key_pressed(VK_SPACE)) && e->cooldown <= 0.0f) {
+    if (fireHeld && e->cooldown <= 0.0f) {
         if (!mod_ok(e, MOD_GUN)) {
             module_notice(e, "GUN DESTROYED - CANNOT FIRE", RGB32(255, 110, 90));
         } else {
@@ -1463,30 +1547,63 @@ static void upd_player(Entity *e, float dt)
 
 /* ---------- 9.3 子弹 ---------- */
 
-static void player_die(void)
+static int any_player_alive(void)
 {
-    if (g_state != 0 || !g_player) return;
-    g_state = 1;
-    explode(g_player->x, g_player->y, COLOR_PLAYER, 44, 430.0f, 12.0f);
-    add_wreck(g_player);
-    g_player->active = 0;
-    g_entCount--;
+    int i;
+    for (i = 0; i < MAX_PLAYERS; i++)
+        if (g_players[i] && g_players[i]->active && g_players[i]->type == T_PLAYER) return 1;
+    return 0;
 }
 
-static void damage_player(float dmg, float hx, float hy)
+/* 敌人 AI 找最近的一个活着的玩家当目标（双人模式谁近打谁） */
+static Entity *nearest_player(float x, float y)
 {
-    if (g_state != 0 || !g_player) return;
-    g_hp -= (int)dmg;
-    if (g_hp < 0) g_hp = 0;
-    g_player->hp = g_hp;
+    int i;
+    Entity *best = NULL;
+    float bd = 1e18f;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        Entity *p = g_players[i];
+        float d;
+        if (!p || !p->active || p->type != T_PLAYER) continue;
+        d = lenf(p->x - x, p->y - y);
+        if (d < bd) { bd = d; best = p; }
+    }
+    return best;
+}
+
+static void player_die(Entity *p)
+{
+    int pid;
+    if (!p || !p->active) return;
+    pid = (p->pid >= 0 && p->pid < MAX_PLAYERS) ? p->pid : 0;
+    g_pHp[pid] = 0;
+    p->hp = 0;
+    explode(p->x, p->y, p->color, 44, 430.0f, 12.0f);
+    add_wreck(p);
+    p->active = 0;
+    g_entCount--;
+    /* 双人模式：一个倒下另一个还能接着打，两个都倒下才 GAME OVER */
+    if (!any_player_alive()) g_state = 1;
+}
+
+static void damage_player(Entity *p, float dmg, float hx, float hy)
+{
+    int pid;
+    if (g_state != 0 || !p || !p->active) return;
+    pid = (p->pid >= 0 && p->pid < MAX_PLAYERS) ? p->pid : 0;
+    g_pHp[pid] -= (int)dmg;
+    if (g_pHp[pid] < 0) g_pHp[pid] = 0;
+    p->hp = g_pHp[pid];
     g_flash = 0.25f;
     g_shake = 8.0f;
-    g_player->hurt = 0.15f;
-    if (g_hp <= 0) {
-        player_die();
+    p->hurt = 0.15f;
+    if (g_pHp[pid] <= 0) {
+        player_die(p);
         return;
     }
-    module_on_hit(g_player, dmg, hx, hy);   /* 可能打坏模块，甚至打爆弹药架殉爆 */
+    module_on_hit(p, dmg, hx, hy);   /* 可能打坏模块，甚至打爆弹药架殉爆 */
+    if (!p->active) return;
+    if (p->hp <= 0) player_die(p);
 }
 
 /* 击毁一辆敌方坦克：加分、记击杀、爆炸、留残骸
@@ -1558,11 +1675,16 @@ static void upd_bullet(Entity *e, float dt)
             return;
         }
     } else {
-        if (g_player && g_player->active && circles_hit(e, g_player)) {
-            kill(e);
-            burst(g_player->x, g_player->y, 11, RGB32(255, 140, 120), 270.0f);
-            damage_player(e->damage, e->x, e->y);
-            return;
+        int k;
+        for (k = 0; k < MAX_PLAYERS; k++) {
+            Entity *p = g_players[k];
+            if (!p || !p->active || p->type != T_PLAYER) continue;
+            if (circles_hit(e, p)) {
+                kill(e);
+                burst(p->x, p->y, 11, RGB32(255, 140, 120), 270.0f);
+                damage_player(p, e->damage, e->x, e->y);
+                return;
+            }
         }
     }
 }
@@ -1572,6 +1694,7 @@ static void upd_bullet(Entity *e, float dt)
 static void upd_tank(Entity *e, float dt)
 {
     const TankSpec *sp;
+    Entity *tgt;
     float dx, dy, dist, ax = 0.0f, ay = 0.0f, k, spd;
     float oldX, oldY;
 
@@ -1583,7 +1706,8 @@ static void upd_tank(Entity *e, float dt)
     if (e->muzzle > 0.0f) e->muzzle -= dt;
     modules_update(e, dt);
 
-    if (!g_player || !g_player->active || g_state != 0) {
+    tgt = nearest_player(e->x, e->y);
+    if (!tgt || g_state != 0) {
         e->vx *= 0.9f;
         e->vy *= 0.9f;
         e->x += e->vx * dt;
@@ -1591,8 +1715,8 @@ static void upd_tank(Entity *e, float dt)
         return;
     }
 
-    dx = g_player->x - e->x;
-    dy = g_player->y - e->y;
+    dx = tgt->x - e->x;
+    dy = tgt->y - e->y;
     dist = lenf(dx, dy);
     if (dist < 0.01f) { dx = 1.0f; dy = 0.0f; dist = 1.0f; }
 
@@ -1705,7 +1829,7 @@ static void upd_tank(Entity *e, float dt)
 
     /* 开火条件：火炮没坏、够得着、看得见、炮口基本对准 */
     if (e->cooldown <= 0.0f && mod_ok(e, MOD_GUN) && dist < sp->range &&
-        los_clear(e->x, e->y, g_player->x, g_player->y)) {
+        los_clear(e->x, e->y, tgt->x, tgt->y)) {
         float want = atan2f(dy, dx);
         float diff = e->aim - want;
         while (diff >  PI_F) diff -= 2.0f * PI_F;
@@ -1734,11 +1858,11 @@ static void upd_tank(Entity *e, float dt)
 
 /* ---------- 9.5 敌方刷新 ---------- */
 
-static const int g_spawnOrder[10] = { 0, 1, 0, 1, 2, 1, 0, 3, 2, 1 };
+static const int g_spawnOrder[12] = { 0, 1, 0, 1, 2, 1, 0, 3, 2, 1, 4, 1 };
 
 static void spawn_enemy(void)
 {
-    int spec = (g_spawnSeq < 10) ? g_spawnOrder[g_spawnSeq] : (rand() % 4);
+    int spec = (g_spawnSeq < 12) ? g_spawnOrder[g_spawnSeq] : (rand() % VEHICLE_COUNT);
     const TankSpec *sp = &g_specs[spec];
     Entity *t = spawn(T_TANK);
     float x = 0.0f, y = 0.0f;
@@ -1766,7 +1890,9 @@ static void spawn_enemy(void)
 
 static void reset_game(void)
 {
-    int i, n;
+    int i, total;
+    int pSpec[MAX_PLAYERS];
+    float px[MAX_PLAYERS], py[MAX_PLAYERS];
 
     g_level = &g_levels[g_levelIdx];
     g_rng = 20260101u + (unsigned)g_levelIdx * 7919u;
@@ -1785,37 +1911,64 @@ static void reset_game(void)
     g_enemyMax = MAX_ENEMIES;        /* 场上最多 2 辆，打死一辆才补一辆 */
     g_spawnSeq = 0;
     g_time = 0.0f;
-    g_playerNotice[0] = '\0';
-    g_playerNoticeT = 0.0f;
-
-    g_playerMaxHp = (int)g_playerSpecs[PLAYER_SPEC].hp;
-    g_hp = g_playerMaxHp;
-
-    g_player = spawn(T_PLAYER);
-    if (g_player) {
-        g_player->x = g_level->spawnX;
-        g_player->y = g_level->spawnY;
-        g_player->spec = PLAYER_SPEC;
-        g_player->r = g_specs[PLAYER_SPEC].radius;
-        g_player->maxHp = g_playerMaxHp;
-        g_player->hp = g_hp;
-        g_player->heading = 0.0f;
-        g_player->aim = 0.0f;
-        g_player->color = COLOR_PLAYER;
-        g_player->update = upd_player;
-        modules_init(g_player, (float)g_playerMaxHp);
-        resolve_walls(g_player);
+    g_menu = 0;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        g_players[i] = NULL;
+        g_pHp[i] = 0;
+        g_pMaxHp[i] = 0;
+        g_pNotice[i][0] = '\0';
+        g_pNoticeT[i] = 0.0f;
+        g_pNoticeCol[i] = COLOR_TEXT;
     }
+    g_player = NULL;
+
+    /* 单人：只有 P1（默认中型 MEDIUM）
+     * 双人：P1 中型 MEDIUM，P2 步战车 IFV（两个人一起打 AI） */
+    if (g_numPlayers < 1) g_numPlayers = 1;
+    if (g_numPlayers > MAX_PLAYERS) g_numPlayers = MAX_PLAYERS;
+    pSpec[0] = PLAYER_SPEC;
+    pSpec[1] = IFV_SPEC;
+    px[0] = g_level->spawnX;
+    py[0] = g_level->spawnY;
+    px[1] = g_level->spawnX + 46.0f;
+    py[1] = g_level->spawnY + 40.0f;
+
+    for (i = 0; i < g_numPlayers; i++) {
+        Entity *p;
+        int spec = pSpec[i];
+        int mhp = (int)g_playerSpecs[spec].hp;
+
+        p = spawn(T_PLAYER);
+        if (!p) continue;
+        p->pid = i;
+        p->x = px[i];
+        p->y = py[i];
+        p->spec = spec;
+        p->r = g_specs[spec].radius;
+        g_pMaxHp[i] = mhp;
+        g_pHp[i] = mhp;
+        p->maxHp = mhp;
+        p->hp = mhp;
+        p->heading = 0.0f;
+        p->aim = 0.0f;
+        p->color = (i == 0) ? COLOR_PLAYER : COLOR_PLAYER2;
+        p->update = upd_player;
+        modules_init(p, (float)mhp);
+        resolve_walls(p);
+        px[i] = p->x; py[i] = p->y;
+        g_players[i] = p;
+    }
+    g_player = g_players[0];
 
     /* 镜头直接怼到出生点，别从上一个地图滑过来 */
     g_camX = clampf(g_level->spawnX - WIN_W * 0.5f, 0.0f, g_level->worldW - WIN_W);
     g_camY = clampf(g_level->spawnY - WIN_H * 0.5f, 0.0f, g_level->worldH - WIN_H);
 
-    n = g_enemyMax;
-    for (i = 0; i < n; i++) spawn_enemy();
+    total = g_enemyMax;
+    for (i = 0; i < total; i++) spawn_enemy();
 }
 
-/* 玩家换车：按 1/2/3/4 切换 轻/中/重/狙。
+/* 玩家换车：按 1/2/3/4/5 切换 轻/中/重/狙/步战车（只切 P1）。
  * 当前血量百分比保留（不会靠换车回满血），新载具的 5 个模块完好 */
 static void player_switch_vehicle(int spec)
 {
@@ -1824,21 +1977,21 @@ static void player_switch_vehicle(int spec)
     char buf[48];
 
     if (!p || !p->active || g_state != 0) return;
-    if (spec < 0 || spec >= 4 || spec == p->spec) return;
+    if (spec < 0 || spec >= VEHICLE_COUNT || spec == p->spec) return;
 
-    ratio = (g_playerMaxHp > 0) ? (float)g_hp / (float)g_playerMaxHp : 1.0f;
+    ratio = (g_pMaxHp[0] > 0) ? (float)g_pHp[0] / (float)g_pMaxHp[0] : 1.0f;
     p->spec = spec;
     p->r = g_specs[spec].radius;
-    g_playerMaxHp = (int)g_playerSpecs[spec].hp;
-    g_hp = (int)((float)g_playerMaxHp * ratio + 0.5f);
-    if (g_hp < 1) g_hp = 1;
-    if (g_hp > g_playerMaxHp) g_hp = g_playerMaxHp;
-    p->maxHp = g_playerMaxHp;
-    p->hp = g_hp;
+    g_pMaxHp[0] = (int)g_playerSpecs[spec].hp;
+    g_pHp[0] = (int)((float)g_pMaxHp[0] * ratio + 0.5f);
+    if (g_pHp[0] < 1) g_pHp[0] = 1;
+    if (g_pHp[0] > g_pMaxHp[0]) g_pHp[0] = g_pMaxHp[0];
+    p->maxHp = g_pMaxHp[0];
+    p->hp = g_pHp[0];
     p->cooldown = 0.25f;             /* 换车后炮闩稍等一下，免得瞬间连射 */
     p->vx *= 0.4f;
     p->vy *= 0.4f;
-    modules_init(p, (float)g_playerMaxHp);
+    modules_init(p, (float)g_pMaxHp[0]);
     resolve_walls(p);
 
     snprintf(buf, sizeof(buf), "SWITCHED TO %s", g_specs[spec].name);
@@ -1850,11 +2003,38 @@ static void player_switch_vehicle(int spec)
 static void camera_update(float dt)
 {
     float tx, ty;
+    int i, cnt = 0;
+    float minx = 0.0f, maxx = 0.0f, miny = 0.0f, maxy = 0.0f;
     if (!g_level) return;
 
-    if (g_player && g_player->active) {
-        tx = g_player->x - WIN_W * 0.5f;
-        ty = g_player->y - WIN_H * 0.5f;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        Entity *p = g_players[i];
+        if (!p || !p->active || p->type != T_PLAYER) continue;
+        if (cnt == 0) { minx = maxx = p->x; miny = maxy = p->y; }
+        else {
+            if (p->x < minx) minx = p->x;
+            if (p->x > maxx) maxx = p->x;
+            if (p->y < miny) miny = p->y;
+            if (p->y > maxy) maxy = p->y;
+        }
+        cnt++;
+    }
+
+    if (cnt == 1) {
+        tx = (minx + maxx) * 0.5f - WIN_W * 0.5f;
+        ty = (miny + maxy) * 0.5f - WIN_H * 0.5f;
+    } else if (cnt >= 2) {
+        /* 双人：两人离得不算太远就取中点，保证同屏都看得见；太远就跟 P1 */
+        if (maxx - minx <= WIN_W - 120.0f && maxy - miny <= WIN_H - 120.0f) {
+            tx = (minx + maxx) * 0.5f - WIN_W * 0.5f;
+            ty = (miny + maxy) * 0.5f - WIN_H * 0.5f;
+        } else if (g_player && g_player->active) {
+            tx = g_player->x - WIN_W * 0.5f;
+            ty = g_player->y - WIN_H * 0.5f;
+        } else {
+            tx = (minx + maxx) * 0.5f - WIN_W * 0.5f;
+            ty = (miny + maxy) * 0.5f - WIN_H * 0.5f;
+        }
     } else {
         tx = g_level->worldW * 0.5f - WIN_W * 0.5f;
         ty = g_level->worldH * 0.5f - WIN_H * 0.5f;
@@ -1900,7 +2080,8 @@ static void update_all(float dt)
 
     if (g_flash > 0.0f) g_flash -= dt * 3.0f;
     if (g_flash < 0.0f) g_flash = 0.0f;
-    if (g_playerNoticeT > 0.0f) g_playerNoticeT -= dt;
+    for (i = 0; i < MAX_PLAYERS; i++)
+        if (g_pNoticeT[i] > 0.0f) g_pNoticeT[i] -= dt;
 
     if (g_shake > 0.0f) {
         g_shake -= dt * 26.0f;
@@ -2506,7 +2687,7 @@ static void draw_minimap(void)
         if (e->type == T_TANK) {
             fill_rect(mx + (int)(e->x * s) - 2, my + (int)(e->y * s) - 2, 4, 4, e->color);
         } else if (e->type == T_PLAYER) {
-            fill_rect(mx + (int)(e->x * s) - 3, my + (int)(e->y * s) - 3, 6, 6, COLOR_PLAYER);
+            fill_rect(mx + (int)(e->x * s) - 3, my + (int)(e->y * s) - 3, 6, 6, e->color);
         }
     }
 
@@ -2514,15 +2695,21 @@ static void draw_minimap(void)
     draw_text(mx - 2, my - 19, "RADAR", COLOR_DIM, -1);
 }
 
-/* 左下角的玩家模块状态面板：5 个模块各一条耐久条 */
-static void draw_module_panel(void)
+/* 一个玩家的模块状态面板：5 个模块各一条耐久条
+ * compact = 0：单人模式，宽条 + REPAIR x.xs
+ * compact = 1：双人模式，紧凑版（每个玩家一块，并排放得下） */
+static void draw_module_panel_at(const Entity *p, int x0, int y0, int compact)
 {
-    Entity *p = g_player;
+    static const char *shortName[MOD_COUNT] = { "ENGINE", "TRACKS", "GUN", "TURRET", "AMMO" };
     int m;
+    int step = compact ? 80 : 104;
+    int bw   = compact ? 72 : 92;
+    int bh   = compact ? 5 : 6;
+    int by   = y0 + (compact ? 24 : 25);
     if (!p || !p->active) return;
 
     for (m = 0; m < MOD_COUNT; m++) {
-        int x = 20 + m * 104;
+        int x = x0 + m * step;
         float ratio = (p->modMax[m] > 0.0f) ? p->modHp[m] / p->modMax[m] : 0.0f;
         unsigned fill, txt;
         if (ratio <= 0.0f)     { fill = RGB32(255, 70, 70);  txt = RGB32(255, 120, 110); }
@@ -2530,14 +2717,15 @@ static void draw_module_panel(void)
         else                   { fill = RGB32(80, 200, 140); txt = COLOR_DIM; }
         if (p->modHurt[m] > 0.0f) fill = RGB32(255, 255, 255);
 
-        draw_text(x, 60, g_modNames[m], txt, -1);
-        fill_rect(x, 85, 92, 6, RGB32(24, 28, 36));
-        fill_rect(x, 85, (int)(92.0f * clampf(ratio, 0.0f, 1.0f)), 6, fill);
-        rect_outline(x, 85, 92, 6, RGB32(90, 100, 116));
+        draw_text(x, y0, compact ? shortName[m] : g_modNames[m], txt, -1);
+        fill_rect(x, by, bw, bh, RGB32(24, 28, 36));
+        fill_rect(x, by, (int)((float)bw * clampf(ratio, 0.0f, 1.0f)), bh, fill);
+        rect_outline(x, by, bw, bh, RGB32(90, 100, 116));
         if (ratio <= 0.0f && p->repairT[m] > 0.0f) {
             char buf[24];
-            sprintf(buf, "REPAIR %.1fs", p->repairT[m]);
-            draw_text(x, 94, buf, RGB32(255, 150, 110), -1);
+            if (compact) sprintf(buf, "FIX %.1fs", p->repairT[m]);
+            else         sprintf(buf, "REPAIR %.1fs", p->repairT[m]);
+            draw_text(x, by + bh + 3, buf, RGB32(255, 150, 110), -1);
         }
     }
 }
@@ -2551,17 +2739,103 @@ static void draw_hud(void)
     hud_bar(0, 114, 0.55f);
     hud_bar(WIN_H - 40, 40, 0.55f);
 
+    if (g_numPlayers >= 2) {
+        /* ================= 双人 HUD：左右两套血条 + 模块面板 ================= */
+        int k;
+        for (k = 0; k < MAX_PLAYERS; k++) {
+            Entity *pl = g_players[k];
+            int alive = (pl && pl->active);
+            int x0 = (k == 0) ? 20 : 440;
+            int cx = (k == 0) ? 225 : 640;
+            float hr = (g_pMaxHp[k] > 0) ? (float)g_pHp[k] / (float)g_pMaxHp[k] : 0.0f;
+            unsigned pcol = (k == 0) ? COLOR_PLAYER : COLOR_PLAYER2;
+
+            fill_rect(x0, 20, 120, 15, RGB32(26, 30, 40));
+            fill_rect(x0 + 1, 21, (int)(118.0f * clampf(hr, 0.0f, 1.0f)), 13,
+                      (hr > 0.5f) ? RGB32(90, 220, 140)
+                                  : (hr > 0.25f ? RGB32(250, 200, 90) : RGB32(255, 90, 90)));
+            rect_outline(x0, 20, 120, 15, pcol);
+
+            sprintf(buf, "P%d %d/%d", k + 1, g_pHp[k], g_pMaxHp[k]);
+            draw_text(x0 + 126, 19, buf, alive ? COLOR_TEXT : COLOR_DIM, 0);
+
+            if (alive && pl) {
+                sprintf(buf, "%s", g_specs[pl->spec].name);
+                draw_text(x0 + 226, 19, buf, pcol, 0);
+            } else {
+                draw_text(x0 + 226, 19, "DOWN", RGB32(255, 110, 90), 0);
+            }
+
+            draw_module_panel_at(pl, x0, 60, 1);
+
+            if (g_pNoticeT[k] > 0.0f && g_pNotice[k][0]) {
+                int w = (int)strlen(g_pNotice[k]) * 6;
+                fill_rect_blend(cx - w / 2 - 6, 120, w + 12, 18, RGB32(0, 0, 0), 0.45f);
+                draw_text(cx - w / 2, 123, g_pNotice[k], g_pNoticeCol[k], -1);
+            }
+        }
+
+        sprintf(buf, "SCORE %d", g_score);
+        draw_text(892, 18, buf, COLOR_TEXT, 0);
+        sprintf(buf, "KILL %d", g_kills);
+        draw_text(1002, 18, buf, COLOR_DIM, 0);
+
+        sprintf(buf, "MAP %d/%d  %s", g_levelIdx + 1, LEVEL_COUNT, g_level->name);
+        draw_text(20, 42, buf, COLOR_ACCENT, 0);
+
+        draw_text(WIN_W - 300, 42, "P1 WASD+MOUSE  |  P2 ARROWS+ENTER", COLOR_DIM, 0);
+
+        if (g_debug) {
+            int tanks = 0, bul = 0, par = 0;
+            for (i = 0; i < MAX_ENTITIES; i++) {
+                if (!g_ent[i].active) continue;
+                if (g_ent[i].type == T_TANK) tanks++;
+                else if (g_ent[i].type == T_BULLET) bul++;
+            }
+            for (i = 0; i < MAX_PARTICLES; i++) if (g_par[i].active) par++;
+            sprintf(buf, "FPS %.1f  TANK %d/%d  BULLET %d  PARTICLE %d  WALL %d  TUFT %d  CAM %.0f,%.0f",
+                    g_fps, tanks, g_enemyMax, bul, par, g_wallCount, g_tuftCount, g_camX, g_camY);
+            draw_text(20, WIN_H - 30, buf, COLOR_ACCENT, -1);
+        } else {
+            sprintf(buf, "FPS %.1f   [TAB] map   [R] reset   [1-5] P1 vehicle   [M] menu   [F1] debug   [ESC] quit", g_fps);
+            draw_text(20, WIN_H - 30, buf, COLOR_DIM, 0);
+        }
+
+        draw_minimap();
+
+        /* 准星（归 P1 鼠标用） */
+        {
+            int mx = g_mouseX, my = g_mouseY;
+            line(mx - 11, my, mx - 4, my, COLOR_ACCENT);
+            line(mx + 4, my, mx + 11, my, COLOR_ACCENT);
+            line(mx, my - 11, mx, my - 4, COLOR_ACCENT);
+            line(mx, my + 4, mx, my + 11, COLOR_ACCENT);
+        }
+
+        if (g_state == 1) {
+            fill_rect_blend(0, 0, WIN_W, WIN_H, RGB32(0, 0, 0), 0.62f);
+            draw_text(WIN_W / 2 - 104, WIN_H / 2 - 60, "GAME OVER", RGB32(255, 90, 90), 1);
+            sprintf(buf, "SCORE %d   KILL %d", g_score, g_kills);
+            draw_text(WIN_W / 2 - 90, WIN_H / 2 + 6, buf, COLOR_TEXT, 0);
+            draw_text(WIN_W / 2 - 196, WIN_H / 2 + 42,
+                      "press R to restart  /  M to menu  /  TAB to change map", COLOR_DIM, 0);
+        }
+        return;
+    }
+
+    /* ================= 单人 HUD ================= */
+
     /* 玩家血条 */
     fill_rect(20, 20, 262, 16, RGB32(26, 30, 40));
     {
-        float hr = (g_playerMaxHp > 0) ? (float)g_hp / (float)g_playerMaxHp : 0.0f;
+        float hr = (g_pMaxHp[0] > 0) ? (float)g_pHp[0] / (float)g_pMaxHp[0] : 0.0f;
         fill_rect(21, 21, (int)(260.0f * clampf(hr, 0.0f, 1.0f)), 14,
                   (hr > 0.5f) ? RGB32(90, 220, 140)
                               : (hr > 0.25f ? RGB32(250, 200, 90) : RGB32(255, 90, 90)));
     }
     rect_outline(20, 20, 262, 16, COLOR_DIM);
 
-    sprintf(buf, "%d/%d", g_hp, g_playerMaxHp);
+    sprintf(buf, "%d/%d", g_pHp[0], g_pMaxHp[0]);
     draw_text(292, 18, buf, COLOR_TEXT, 0);
 
     sprintf(buf, "SCORE %d", g_score);
@@ -2573,8 +2847,9 @@ static void draw_hud(void)
     sprintf(buf, "MAP %d/%d  %s", g_levelIdx + 1, LEVEL_COUNT, g_level->name);
     draw_text(20, 42, buf, COLOR_ACCENT, 0);
 
-    sprintf(buf, "TANK %s (%d/4)  [1-4] SWITCH",
-            g_specs[p ? p->spec : PLAYER_SPEC].name, (p ? p->spec : PLAYER_SPEC) + 1);
+    sprintf(buf, "TANK %s (%d/%d)  [1-%d] SWITCH",
+            g_specs[p ? p->spec : PLAYER_SPEC].name, (p ? p->spec : PLAYER_SPEC) + 1,
+            VEHICLE_COUNT, VEHICLE_COUNT);
     draw_text(250, 42, buf, COLOR_TEXT, 0);
 
     sprintf(buf, "%d x %d", (int)g_level->worldW, (int)g_level->worldH);
@@ -2583,13 +2858,13 @@ static void draw_hud(void)
     draw_text(WIN_W - 316, 18, "WASD MOVE - MOUSE AIM - FIRE", COLOR_DIM, 0);
 
     /* 玩家 5 个模块的耐久面板 */
-    draw_module_panel();
+    draw_module_panel_at(p, 20, 60, 0);
 
     /* 玩家最近一条模块提示（比如 TRACKS DESTROYED!） */
-    if (g_playerNoticeT > 0.0f && g_playerNotice[0]) {
-        int w = (int)strlen(g_playerNotice) * 8;
+    if (g_pNoticeT[0] > 0.0f && g_pNotice[0][0]) {
+        int w = (int)strlen(g_pNotice[0]) * 8;
         fill_rect_blend(WIN_W / 2 - w / 2 - 8, 120, w + 16, 20, RGB32(0, 0, 0), 0.45f);
-        draw_text(WIN_W / 2 - w / 2, 123, g_playerNotice, g_playerNoticeCol, 0);
+        draw_text(WIN_W / 2 - w / 2, 123, g_pNotice[0], g_pNoticeCol[0], 0);
     }
 
     if (g_debug) {
@@ -2604,7 +2879,7 @@ static void draw_hud(void)
                 g_fps, tanks, g_enemyMax, bul, par, g_wallCount, g_tuftCount, g_camX, g_camY);
         draw_text(20, WIN_H - 30, buf, COLOR_ACCENT, -1);
     } else {
-        sprintf(buf, "FPS %.1f   [TAB] map   [R] reset   [1-4] vehicle   [F1] debug   [ESC] quit", g_fps);
+        sprintf(buf, "FPS %.1f   [TAB] map   [R] reset   [1-5] vehicle   [M] menu   [F1] debug   [ESC] quit", g_fps);
         draw_text(20, WIN_H - 30, buf, COLOR_DIM, 0);
     }
 
@@ -2624,7 +2899,8 @@ static void draw_hud(void)
         draw_text(WIN_W / 2 - 104, WIN_H / 2 - 60, "GAME OVER", RGB32(255, 90, 90), 1);
         sprintf(buf, "SCORE %d   KILL %d", g_score, g_kills);
         draw_text(WIN_W / 2 - 90, WIN_H / 2 + 6, buf, COLOR_TEXT, 0);
-        draw_text(WIN_W / 2 - 150, WIN_H / 2 + 42, "press R to restart  /  TAB to change map", COLOR_DIM, 0);
+        draw_text(WIN_W / 2 - 230, WIN_H / 2 + 42,
+                  "press R to restart  /  M to menu  /  TAB to change map", COLOR_DIM, 0);
     }
 }
 
@@ -2650,9 +2926,13 @@ static void render(void)
         if (!e->active || e->type != T_BULLET) continue;
         draw_bullet(e);
     }
-    if (g_player && g_player->active) {
-        draw_tank_body(g_player, &g_shape[g_player->spec], COLOR_PLAYER, RGB32(16, 50, 76), 1.0f);
-        draw_tank_hp(g_player, &g_shape[g_player->spec]);
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        Entity *pl = g_players[i];
+        unsigned trim;
+        if (!pl || !pl->active || pl->type != T_PLAYER) continue;
+        trim = (i == 0) ? RGB32(16, 50, 76) : RGB32(86, 44, 14);
+        draw_tank_body(pl, &g_shape[pl->spec], pl->color, trim, 1.0f);
+        draw_tank_hp(pl, &g_shape[pl->spec]);
     }
 
     if (g_flash > 0.0f) {
@@ -2665,26 +2945,132 @@ static void render(void)
     draw_hud();
 }
 
+/* ---------- 11.5 主菜单 ---------- */
+
+/* 主界面：中文标题 + 两个大按钮（单机 / 双人） */
+static void render_menu(void)
+{
+    int x, y, k;
+    float pul = 0.5f + 0.5f * sinf((float)GetTickCount() * 0.004f);
+
+    /* 背景直接用当前地图的地面 + 压一层暗色，看着像游戏的标题页 */
+    draw_ground();
+    for (y = 0; y < WIN_H; y++)
+        for (x = 0; x < WIN_W; x++)
+            blend_px(x, y, RGB32(8, 12, 18), 0.72f);
+
+    /* 装饰框 */
+    rect_outline(140, 84, WIN_W - 280, WIN_H - 168, RGB32(80, 220, 200));
+    rect_outline(146, 90, WIN_W - 292, WIN_H - 180, RGB32(40, 92, 92));
+
+    /* 标题（中文走宽字符字体，不然 UTF-8 会乱码） */
+    draw_text_w(WIN_W / 2 - 148, 118, L"迷你坦克引擎 4.0", RGB32(235, 244, 255), 1);
+    draw_text(WIN_W / 2 - 150, 170, "MiniEngine 4.0  -  MODULAR TANKS", COLOR_ACCENT, 0);
+
+    /* 两个选项按钮 */
+    for (k = 0; k < 2; k++) {
+        int by = (k == 0) ? MENU_Y1 : MENU_Y2;
+        int sel = (g_menuSel == k);
+        unsigned edge = sel ? RGB32(110, 240, 215) : RGB32(70, 82, 100);
+        unsigned bgc  = sel ? RGB32(26, 62, 70) : RGB32(20, 26, 36);
+        const wchar_t *label = (k == 0) ? L"单机模式    SINGLE PLAYER" : L"双人模式    TWO PLAYERS";
+
+        fill_rect(MENU_BX, by, MENU_BW, MENU_BH, bgc);
+        if (sel) fill_rect(MENU_BX, by, 10, MENU_BH, RGB32(110, 240, 215));
+        rect_outline(MENU_BX, by, MENU_BW, MENU_BH, edge);
+        if (sel) {
+            int a = (int)(40.0f + 60.0f * pul);
+            rect_outline(MENU_BX - 3, by - 3, MENU_BW + 6, MENU_BH + 6, RGB32(a, 200, a + 60 > 255 ? 255 : a + 60));
+        }
+        draw_text_w(MENU_BX + 34, by + 30, label, sel ? RGB32(255, 255, 255) : COLOR_TEXT, 0);
+    }
+
+    /* 当前选中项的说明 */
+    {
+        const wchar_t *cur = (g_menuSel == 0)
+            ? L"单机模式：一个人打坦克，地图上最多同时 2 辆敌车，打爆一辆才补一辆。"
+            : L"双人模式：两个人一起打 AI，P1 蓝色中型坦克，P2 橙色步战车。";
+        draw_text_w(WIN_W / 2 - 380, 520, cur, RGB32(190, 204, 222), -1);
+    }
+
+    draw_text_w(WIN_W / 2 - 322, 588, L"W / S 或 ↑ / ↓ 选择      ENTER 或 鼠标左键 开始      ESC 退出", COLOR_DIM, -1);
+    draw_text_w(WIN_W / 2 - 322, 624, L"提示：游戏中按 M 可以随时回到这个主界面", RGB32(120, 150, 150), -1);
+}
+
 /* =========================== 12. 帧驱动 ================================== */
+
+/* 主菜单里按下确认：根据选项开始游戏 */
+static void start_game_mode(int sel)
+{
+    g_menuSel = (sel == 1) ? 1 : 0;
+    g_numPlayers = g_menuSel + 1;
+    reset_game();                /* reset_game 会把 g_menu 清 0，直接进入游戏 */
+}
+
+/* 主菜单输入（每显示帧处理一次）：
+ *   W / S 或 ↑ / ↓ 选择，ENTER / 空格 / 鼠标左键 确认，1 / 2 直接选单机 / 双人 */
+static void handle_menu_input(void)
+{
+    static int lastMX = -1, lastMY = -1;
+    int hover = -1;
+    int moved = 0;
+
+    if (key_pressed('W') || key_pressed(VK_UP))   g_menuSel = 0;
+    if (key_pressed('S') || key_pressed(VK_DOWN)) g_menuSel = 1;
+
+    if (g_mouseX >= MENU_BX && g_mouseX <= MENU_BX + MENU_BW) {
+        if (g_mouseY >= MENU_Y1 && g_mouseY <= MENU_Y1 + MENU_BH) hover = 0;
+        if (g_mouseY >= MENU_Y2 && g_mouseY <= MENU_Y2 + MENU_BH) hover = 1;
+    }
+    /* 只有鼠标真的动了才用悬停改选项，免得鼠标停在按钮上时键盘选不动 */
+    if (lastMX < 0) {
+        lastMX = g_mouseX; lastMY = g_mouseY;
+    } else if (g_mouseX != lastMX || g_mouseY != lastMY) {
+        moved = 1;
+        lastMX = g_mouseX; lastMY = g_mouseY;
+    }
+    if (moved && hover >= 0) g_menuSel = hover;
+
+    {
+        int clickOk = mouse_pressed() && hover >= 0;
+        if (key_pressed(VK_RETURN) || key_pressed(VK_SPACE) ||
+            clickOk || key_pressed('1') || key_pressed('2')) {
+            int sel = g_menuSel;
+            if (key_pressed('1')) sel = 0;
+            if (key_pressed('2')) sel = 1;
+            if (clickOk) sel = hover;
+            start_game_mode(sel);
+        }
+    }
+}
 
 /* 热键必须每显示帧处理一次（逻辑步不一定每帧都走） */
 static void handle_hotkeys(void)
 {
+    if (g_menu) return;
     if (key_pressed('R')) reset_game();
     if (key_pressed(VK_F1)) g_debug = !g_debug;
     if (key_pressed(VK_TAB)) {
         g_levelIdx = (g_levelIdx + 1) % LEVEL_COUNT;
         reset_game();
     }
-    /* 1/2/3/4 切换玩家载具：轻 / 中 / 重 / 狙 */
+    /* 1..5 切换 P1 载具：轻 / 中 / 重 / 狙 / 步战车 */
     if (key_pressed('1')) player_switch_vehicle(0);
     if (key_pressed('2')) player_switch_vehicle(1);
     if (key_pressed('3')) player_switch_vehicle(2);
     if (key_pressed('4')) player_switch_vehicle(3);
+    if (key_pressed('5')) player_switch_vehicle(4);
+    /* M：随时回主菜单（再选单机 / 双人） */
+    if (key_pressed('M')) {
+        g_menu = 1;
+        g_menuSel = 0;
+        g_state = 0;
+    }
 }
 
 static void engine_frame(float dt)
 {
+    if (g_menu) return;
     if (g_state == 0) update_all(dt);
     else {
         g_time += dt;
@@ -2802,7 +3188,7 @@ int main(void)
                lv + 1, g_level->name, g_level->worldW, g_level->worldH, g_wallCount, g_tuftCount);
         ok = check_invariants("reset") && ok;
         run_frames(420, 1);
-        printf("  score=%d kills=%d hp=%d entities=%d\n", g_score, g_kills, g_hp, g_entCount);
+        printf("  score=%d kills=%d hp=%d entities=%d\n", g_score, g_kills, g_pHp[0], g_entCount);
         ok = check_invariants("run") && ok;
         /* 截图前把闪白/震屏清掉，不然整屏都偏白、也没法统计背景像素 */
         g_flash = 0.0f;
@@ -2876,7 +3262,7 @@ int main(void)
             if (t->active || g_kills != killsBefore + 1) ok = 0;
         }
         /* 玩家在这 600 帧里不会死：血量临时拉满，只测刷怪数量 */
-        g_hp = 100000; g_playerMaxHp = 100000;
+        g_pHp[0] = 100000; g_pMaxHp[0] = 100000;
         if (g_player) { g_player->hp = 100000; g_player->maxHp = 100000; }
         for (k = 0; k < 600; k++) {
             int j, a = 0;
@@ -2912,20 +3298,21 @@ int main(void)
             if (t->modHp[MOD_GUN] < t->modMax[MOD_GUN] * 0.49f) ok = 0;
         } else ok = 0;
 
-        /* (4) 玩家换车：4 种载具都能切，血量百分比保留，外形半径跟着换 */
+        /* (4) 玩家换车：5 种载具都能切，血量百分比保留，外形半径跟着换 */
         reset_game();
         if (g_player) {
-            g_hp = g_playerMaxHp / 2;
-            g_player->hp = g_hp;
-            for (spec = 0; spec < 4; spec++) {
-                float ratioBefore = (float)g_hp / (float)g_playerMaxHp;
+            g_pHp[0] = g_pMaxHp[0] / 2;
+            g_player->hp = g_pHp[0];
+            for (spec = 0; spec < VEHICLE_COUNT; spec++) {
+                float ratioBefore = (float)g_pHp[0] / (float)g_pMaxHp[0];
+                if (g_player->spec == spec) continue;    /* 当前就是这辆，不用切 */
                 player_switch_vehicle(spec);
                 printf("切到载具 %d %s: hp=%d/%d spec=%d r=%.0f\n",
-                       spec + 1, g_specs[spec].name, g_hp, g_playerMaxHp,
+                       spec + 1, g_specs[spec].name, g_pHp[0], g_pMaxHp[0],
                        g_player->spec, g_player->r);
                 if (g_player->spec != spec) ok = 0;
-                if (g_playerMaxHp != (int)g_playerSpecs[spec].hp) ok = 0;
-                if (fabsf((float)g_hp / (float)g_playerMaxHp - ratioBefore) > 0.03f) ok = 0;
+                if (g_pMaxHp[0] != (int)g_playerSpecs[spec].hp) ok = 0;
+                if (fabsf((float)g_pHp[0] / (float)g_pMaxHp[0] - ratioBefore) > 0.03f) ok = 0;
                 if (g_player->r != g_specs[spec].radius) ok = 0;
             }
         } else ok = 0;
@@ -2938,7 +3325,7 @@ int main(void)
             g_player->modHp[MOD_GUN] = g_player->modMax[MOD_GUN] * 0.2f;
             g_player->modHp[MOD_AMMO] = g_player->modMax[MOD_AMMO] * 0.6f;
             module_notice(g_player, "TRACKS DESTROYED!", RGB32(255, 110, 90));
-            g_playerNoticeT = 1.5f;
+            g_pNoticeT[0] = 1.5f;
         }
         for (k = 0; k < MAX_ENTITIES; k++) {
             Entity *en = &g_ent[k];
@@ -2959,6 +3346,131 @@ int main(void)
         save_bmp("selftest_modules.bmp");
 
         reset_game();
+
+        /* (6) 主菜单 / 步战车 / 双人模式 */
+        {
+            Entity *m1 = NULL, *m2 = NULL;
+            int j, nP = 0, p2Bullet = 0;
+            float ax0, ay0, ax1, ay1;
+
+            /* 6.1 主菜单截图：选中"双人模式" */
+            g_numPlayers = 1;
+            g_levelIdx = 0;
+            reset_game();
+            g_menu = 1;
+            g_menuSel = 1;
+            render_menu();
+            save_bmp("selftest_menu.bmp");
+
+            /* 6.2 主菜单键盘：↑ 选单机，ENTER 开始；再回菜单 ↓ 选双人，ENTER 开始 */
+            memset(g_key, 0, sizeof(g_key));
+            memset(g_keyPrev, 0, sizeof(g_keyPrev));
+            g_key[VK_UP] = 1; g_keyPrev[VK_UP] = 0;
+            handle_menu_input();
+            printf("主菜单按↑: 选中=%d (应 = 0 单机)\n", g_menuSel);
+            if (g_menuSel != 0) ok = 0;
+
+            memset(g_key, 0, sizeof(g_key));
+            memset(g_keyPrev, 0, sizeof(g_keyPrev));
+            g_key[VK_RETURN] = 1; g_keyPrev[VK_RETURN] = 0;
+            handle_menu_input();
+            nP = 0;
+            for (j = 0; j < MAX_ENTITIES; j++)
+                if (g_ent[j].active && g_ent[j].type == T_PLAYER) nP++;
+            printf("菜单选单机 ENTER: menu=%d numPlayers=%d 场上玩家=%d (应 = 0/1/1)\n",
+                   g_menu, g_numPlayers, nP);
+            if (g_menu != 0 || g_numPlayers != 1 || nP != 1) ok = 0;
+
+            g_menu = 1; g_menuSel = 0;
+            memset(g_key, 0, sizeof(g_key));
+            memset(g_keyPrev, 0, sizeof(g_keyPrev));
+            g_key[VK_DOWN] = 1; g_keyPrev[VK_DOWN] = 0;
+            handle_menu_input();
+            if (g_menuSel != 1) { printf("主菜单按↓没选到双人!\n"); ok = 0; }
+            memset(g_key, 0, sizeof(g_key));
+            memset(g_keyPrev, 0, sizeof(g_keyPrev));
+            g_key[VK_RETURN] = 1; g_keyPrev[VK_RETURN] = 0;
+            handle_menu_input();
+            nP = 0; m1 = NULL; m2 = NULL;
+            for (j = 0; j < MAX_ENTITIES; j++) {
+                if (g_ent[j].active && g_ent[j].type == T_PLAYER) {
+                    if (g_ent[j].pid == 0) m1 = &g_ent[j];
+                    else if (g_ent[j].pid == 1) m2 = &g_ent[j];
+                    nP++;
+                }
+            }
+            printf("菜单选双人 ENTER: menu=%d numPlayers=%d 场上玩家=%d (应 = 0/2/2)\n",
+                   g_menu, g_numPlayers, nP);
+            if (g_menu != 0 || g_numPlayers != 2 || nP != 2) ok = 0;
+            if (!m1 || !m2) { ok = 0; printf("双人玩家没生成出来!\n"); }
+            else {
+                printf("P1 载具=%s  P2 载具=%s (P2 应是 IFV)\n",
+                       g_specs[m1->spec].name, g_specs[m2->spec].name);
+                if (m2->spec != IFV_SPEC) ok = 0;
+                if (m1->pid != 0 || m2->pid != 1) ok = 0;
+            }
+
+            /* 6.3 双人按键各管各的：按住 → 只有 P2 往右跑；按住 ENTER 只有 P2 开火 */
+            if (m1 && m2) {
+                memset(g_key, 0, sizeof(g_key));
+                memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                g_mouseDown = 0; g_mousePrev = 0;
+                g_pHp[0] = 2000; g_pMaxHp[0] = 2000;
+                g_pHp[1] = 2000; g_pMaxHp[1] = 2000;
+                m1->hp = 2000; m2->hp = 2000;
+                ax0 = m1->x; ay0 = m1->y; ax1 = m2->x; ay1 = m2->y;
+                g_key[VK_RIGHT] = 1; g_keyPrev[VK_RIGHT] = 0;
+                for (j = 0; j < 30; j++) {
+                    g_keyPrev[VK_RIGHT] = g_key[VK_RIGHT];
+                    engine_frame(FIXED_DT);
+                }
+                printf("按住→ 30帧: P1 位移 %.1f, P2 位移 %.1f (P1 应≈0，P2 应>5)\n",
+                       lenf(m1->x - ax0, m1->y - ay0), lenf(m2->x - ax1, m2->y - ay1));
+                if (lenf(m2->x - ax1, m2->y - ay1) < 5.0f) ok = 0;
+                if (lenf(m1->x - ax0, m1->y - ay0) > 0.5f) ok = 0;
+
+                memset(g_key, 0, sizeof(g_key));
+                memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                g_key[VK_RETURN] = 1; g_keyPrev[VK_RETURN] = 0;
+                for (j = 0; j < 12; j++) {
+                    g_keyPrev[VK_RETURN] = g_key[VK_RETURN];
+                    engine_frame(FIXED_DT);
+                    if (j == 0) {
+                        int q;
+                        for (q = 0; q < MAX_ENTITIES; q++)
+                            if (g_ent[q].active && g_ent[q].type == T_BULLET && g_ent[q].team == 0) p2Bullet++;
+                    }
+                }
+                printf("按住 ENTER: P2 开火 team0 子弹=%d (必须 > 0)\n", p2Bullet);
+                if (p2Bullet <= 0) ok = 0;
+            }
+
+            /* 6.4 双人 HUD 截图 */
+            if (m1 && m2) {
+                memset(g_key, 0, sizeof(g_key));
+                memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                g_mouseDown = 0; g_mousePrev = 0;
+                g_pHp[0] = 160; g_pMaxHp[0] = 200; m1->hp = 160; m1->maxHp = 200;
+                g_pHp[1] = 110; g_pMaxHp[1] = 150; m2->hp = 110; m2->maxHp = 150;
+                m1->modHp[MOD_TRACKS] = 0.0f; m1->repairT[MOD_TRACKS] = 4.2f;
+                m2->modHp[MOD_TURRET] = 0.0f; m2->repairT[MOD_TURRET] = 5.0f;
+                m2->modHp[MOD_GUN] = m2->modMax[MOD_GUN] * 0.3f;
+                module_notice(m1, "TRACKS DESTROYED!", RGB32(255, 110, 90));
+                module_notice(m2, "TURRET DESTROYED!", RGB32(255, 110, 90));
+                g_pNoticeT[0] = 1.5f; g_pNoticeT[1] = 1.5f;
+                g_flash = 0.0f; g_shake = 0.0f; g_shakeX = g_shakeY = 0.0f;
+                render();
+                save_bmp("selftest_2p.bmp");
+                printf("双人状态[2p] "); ok = check_invariants("2p") && ok;
+            }
+
+            /* 测试完恢复单人状态 */
+            memset(g_key, 0, sizeof(g_key));
+            memset(g_keyPrev, 0, sizeof(g_keyPrev));
+            g_numPlayers = 1;
+            g_menu = 0;
+            reset_game();
+        }
     }
 
     printf("%s\n", ok ? "SELFTEST OK" : "SELFTEST FAILED");
@@ -2998,7 +3510,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow)
         RECT rc = { 0, 0, WIN_W, WIN_H };
         AdjustWindowRect(&rc, style, FALSE);
         g_hwnd = CreateWindowExA(0, wc.lpszClassName,
-                                 "MiniEngine 4.0 - modular tanks (2 enemies, 1-4 switch)",
+                                 "MiniEngine 4.0 - modular tanks (menu 1P/2P, 5 vehicles, max 2 enemies)",
                                  style, CW_USEDEFAULT, CW_USEDEFAULT,
                                  rc.right - rc.left, rc.bottom - rc.top,
                                  NULL, NULL, hInst, NULL);
@@ -3013,7 +3525,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow)
 
     srand((unsigned)time(NULL));
     g_levelIdx = 0;
+    g_numPlayers = 1;
     reset_game();
+    g_menu = 1;                  /* 启动先进主菜单：单机 / 双人 */
+    g_menuSel = 0;
 
     prev = now_sec();
 
@@ -3027,24 +3542,33 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow)
 
         input_poll();
         if (key_pressed(VK_ESCAPE)) break;
-        handle_hotkeys();
 
-        {
-            double t = now_sec();
-            float  dt = (float)(t - prev);
-            int    steps = 0;
-            prev = t;
-            if (dt > 0.25f) dt = 0.25f;
-            g_fps = lerpf(g_fps, (dt > 0.0f) ? (1.0f / dt) : 60.0f, 0.15f);
+        if (g_menu) {
+            /* 主菜单：实时响应，不跑游戏逻辑 */
+            handle_menu_input();
+            render_menu();
+            acc = 0.0;
+            prev = now_sec();
+        } else {
+            handle_hotkeys();
 
-            acc += dt;
-            while (acc >= FIXED_DT && steps < MAX_STEPS_PER_FRAME) {
-                engine_frame(FIXED_DT);
-                acc -= FIXED_DT;
-                steps++;
+            {
+                double t = now_sec();
+                float  dt = (float)(t - prev);
+                int    steps = 0;
+                prev = t;
+                if (dt > 0.25f) dt = 0.25f;
+                g_fps = lerpf(g_fps, (dt > 0.0f) ? (1.0f / dt) : 60.0f, 0.15f);
+
+                acc += dt;
+                while (acc >= FIXED_DT && steps < MAX_STEPS_PER_FRAME) {
+                    engine_frame(FIXED_DT);
+                    acc -= FIXED_DT;
+                    steps++;
+                }
+                if (steps == MAX_STEPS_PER_FRAME) acc = 0.0f;
+                if (steps == 0) render();
             }
-            if (steps == MAX_STEPS_PER_FRAME) acc = 0.0f;
-            if (steps == 0) render();
         }
 
         present();
