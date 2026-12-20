@@ -1,5 +1,7 @@
 # MiniEngine 4.0（模块化版）
 
+> 游戏显示名 / 窗口标题：**嗯...我也不知道起什么名字好**
+
 在 MiniEngine 3.0（桌面 `MiniEngine` 原项目原样保留）基础上新建的版本：
 纯 C 写的 2D 坦克小游戏，Win32 + GDI 软件渲染，零第三方库，单文件 `game_engine.c`。
 

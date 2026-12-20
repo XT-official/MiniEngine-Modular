@@ -515,6 +515,28 @@ static void draw_text_w(int x, int y, const wchar_t *s, unsigned c, int big)
     TextOutW(g_memDC, x, y, s, (int)wcslen(s));
 }
 
+/* 宽字符文字居中版：cx 是文字的水平中心 */
+static void draw_text_w_c(int cx, int y, const wchar_t *s, unsigned c, int big)
+{
+    SIZE sz;
+    if (!g_memDC) return;
+    SelectObject(g_memDC, big > 0 ? g_fontCNBig : (big == 0 ? g_fontCNMed : g_fontCNSmall));
+    SetTextColor(g_memDC, RGB((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF));
+    if (GetTextExtentPoint32W(g_memDC, s, (int)wcslen(s), &sz))
+        TextOutW(g_memDC, cx - sz.cx / 2, y, s, (int)wcslen(s));
+}
+
+/* 英文文字居中版：cx 是文字的水平中心 */
+static void draw_text_c(int cx, int y, const char *s, unsigned c, int big)
+{
+    SIZE sz;
+    if (!g_memDC) return;
+    SelectObject(g_memDC, big ? g_fontBig : (big < 0 ? g_fontTiny : g_fontSmall));
+    SetTextColor(g_memDC, RGB((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF));
+    if (GetTextExtentPoint32A(g_memDC, s, (int)strlen(s), &sz))
+        TextOutA(g_memDC, cx - sz.cx / 2, y, s, (int)strlen(s));
+}
+
 /* =========================== 6. 实体系统 ================================= */
 
 typedef struct Entity Entity;
@@ -2964,8 +2986,8 @@ static void render_menu(void)
     rect_outline(146, 90, WIN_W - 292, WIN_H - 180, RGB32(40, 92, 92));
 
     /* 标题（中文走宽字符字体，不然 UTF-8 会乱码） */
-    draw_text_w(WIN_W / 2 - 148, 118, L"迷你坦克引擎 4.0", RGB32(235, 244, 255), 1);
-    draw_text(WIN_W / 2 - 150, 170, "MiniEngine 4.0  -  MODULAR TANKS", COLOR_ACCENT, 0);
+    draw_text_w_c(WIN_W / 2, 112, L"嗯...我也不知道起什么名字好", RGB32(235, 244, 255), 1);
+    draw_text_c(WIN_W / 2, 172, "MiniEngine 4.0  -  MODULAR TANKS", COLOR_ACCENT, 0);
 
     /* 两个选项按钮 */
     for (k = 0; k < 2; k++) {
@@ -2990,11 +3012,11 @@ static void render_menu(void)
         const wchar_t *cur = (g_menuSel == 0)
             ? L"单机模式：一个人打坦克，地图上最多同时 2 辆敌车，打爆一辆才补一辆。"
             : L"双人模式：两个人一起打 AI，P1 蓝色中型坦克，P2 橙色步战车。";
-        draw_text_w(WIN_W / 2 - 380, 520, cur, RGB32(190, 204, 222), -1);
+        draw_text_w_c(WIN_W / 2, 520, cur, RGB32(190, 204, 222), -1);
     }
 
-    draw_text_w(WIN_W / 2 - 322, 588, L"W / S 或 ↑ / ↓ 选择      ENTER 或 鼠标左键 开始      ESC 退出", COLOR_DIM, -1);
-    draw_text_w(WIN_W / 2 - 322, 624, L"提示：游戏中按 M 可以随时回到这个主界面", RGB32(120, 150, 150), -1);
+    draw_text_w_c(WIN_W / 2, 588, L"W / S 或 ↑ / ↓ 选择      ENTER 或 鼠标左键 开始      ESC 退出", COLOR_DIM, -1);
+    draw_text_w_c(WIN_W / 2, 624, L"提示：游戏中按 M 可以随时回到这个主界面", RGB32(120, 150, 150), -1);
 }
 
 /* =========================== 12. 帧驱动 ================================== */
@@ -3516,6 +3538,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow)
                                  NULL, NULL, hInst, NULL);
     }
     if (!g_hwnd) return 1;
+    /* 窗口标题用宽字符设置，中文不会乱码 */
+    SetWindowTextW(g_hwnd, L"嗯...我也不知道起什么名字好");
 
     if (!render_init(g_hwnd)) return 1;
 
