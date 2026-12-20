@@ -21,7 +21,7 @@ if not defined GCC (
 echo Using: %GCC%
 
 echo [1/2] Building game_engine.exe ...
-"%GCC%" -O2 -Wall -Wextra -std=c11 game_engine.c -o game_engine.exe -lgdi32 -lwinmm -mwindows
+"%GCC%" -O2 -Wall -Wextra -std=c11 game_engine.c -o game_engine.exe -lgdi32 -lwinmm -lws2_32 -mwindows
 if errorlevel 1 (
     echo [X] Build failed. Send the errors above to me.
     pause
@@ -29,8 +29,8 @@ if errorlevel 1 (
 )
 echo       OK, 0 warnings.
 
-echo [2/2] Building selftest.exe and running 240 frames ...
-"%GCC%" -O2 -Wall -Wextra -std=c11 game_engine.c -o selftest.exe -lgdi32 -lwinmm -DSELFTEST
+echo [2/2] Building selftest.exe and running all checks ...
+"%GCC%" -O2 -Wall -Wextra -std=c11 -DSELFTEST -finput-charset=UTF-8 -fexec-charset=UTF-8 game_engine.c -o selftest.exe -lgdi32 -lwinmm -lws2_32
 if errorlevel 1 (
     echo [X] Selftest build failed.
     pause
@@ -45,5 +45,5 @@ if errorlevel 1 (
 
 echo.
 echo All good. Double click game_engine.exe to play.
-echo Selftest frames saved as selftest_map1..5.bmp, selftest_modules.bmp, selftest_menu.bmp, selftest_2p.bmp, selftest_fx.bmp, selftest_air.bmp, selftest_support.bmp
+echo Selftest screenshots saved as selftest_*.bmp (menu, 2p, fx, air, support, ally, online, online_host, online_game, map1..5, vehicles, modules)
 pause

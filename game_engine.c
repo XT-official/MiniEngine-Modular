@@ -24,6 +24,8 @@
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <mmsystem.h>
 #include <stdio.h>
@@ -73,13 +75,24 @@
 #define COLOR_TEXT       RGB32(230, 238, 250)
 #define COLOR_DIM        RGB32(140, 152, 170)
 
-/* 主菜单两个选项按钮的位置（输入和绘制共用） */
+/* 主菜单选项按钮的位置（输入和绘制共用）：4.6 起有 4 个选项（单机 / 双人 / 空战 / 在线联机） */
 #define MENU_BX          (WIN_W / 2 - 260)
 #define MENU_BW          520
-#define MENU_BH          76
-#define MENU_Y1          268
-#define MENU_Y2          362
-#define MENU_Y3          456
+#define MENU_BH          70
+#define MENU_Y1          222
+#define MENU_Y2          (MENU_Y1 + MENU_STEP)
+#define MENU_Y3          (MENU_Y1 + MENU_STEP * 2)
+#define MENU_Y4          (MENU_Y1 + MENU_STEP * 3)
+#define MENU_STEP        82
+#define MENU_ITEM_COUNT  4
+
+/* 在线联机子菜单（创建房间 / 加入房间 / 返回）按钮位置 */
+#define OM_BX            (WIN_W / 2 - 280)
+#define OM_BW            560
+#define OM_BH            68
+#define OM_Y1            268
+#define OM_Y2            (OM_Y1 + 82)
+#define OM_Y3            (OM_Y1 + 164)
 
 /* =========================== 1. 工具函数 ================================= */
 
@@ -158,9 +171,32 @@ static HFONT     g_fontCNBig;      /* 主菜单中文字体（微软雅黑，宽
 static HFONT     g_fontCNMed;
 static HFONT     g_fontCNSmall;
 
+/* ---- 4.6 在线联机：加入界面输入 IP 用的小全局（WndProc 里也要用，所以先放这里） ---- */
+static int       g_netTyping;      /* 1 = 正在“加入房间”界面输入 IP（WM_CHAR 会把数字和点写进缓冲） */
+static char      g_netIpBuf[32];
+static int       g_netIpLen;
+static int       g_netJoinEnter;   /* 1 = 在输入框里按了回车 */
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
+    case WM_CHAR:
+        if (g_netTyping) {
+            unsigned ch = (unsigned)wp;
+            if (ch == 8 || ch == 127) {
+                if (g_netIpLen > 0) g_netIpBuf[--g_netIpLen] = '\0';
+            } else if (ch == 13) {
+                g_netJoinEnter = 1;
+            } else if (g_netIpLen < 21 && ((ch >= '0' && ch <= '9') || ch == '.' || ch == '-')) {
+                g_netIpBuf[g_netIpLen++] = (char)ch;
+                g_netIpBuf[g_netIpLen] = '\0';
+            } else if (ch == ':' ) {
+                /* 允许 IP:端口 写法 */
+                if (g_netIpLen < 21) { g_netIpBuf[g_netIpLen++] = ':'; g_netIpBuf[g_netIpLen] = '\0'; }
+            }
+            return 0;
+        }
+        break;
     case WM_DESTROY:
         g_running = 0;
         PostQuitMessage(0);
@@ -1628,11 +1664,30 @@ static float   g_fps;
 static int     g_enemyMax;
 static int     g_spawnSeq;
 
+/* ---- 4.6 在线联机：联机状态 + 主机端保存的客户端输入（网络层在 10.5 节实现） ---- */
+enum { NET_OFF = 0, NET_HOST, NET_CLIENT };
+static int     g_netMode = NET_OFF;      /* 0 单机/本地，1 主机（房主=P1），2 客户端（P2） */
+static int     g_netHasPeer;             /* 主机端：客户端是否在线 */
+static int     g_netPeerLost;            /* 对方掉线 / 离开 */
+static char    g_netLostMsg[72];         /* 掉线时屏幕上的提示 */
+static float   g_netPing;                /* 客户端：到主机的往返延迟（毫秒） */
+typedef struct {
+    float    aimX, aimY;     /* 客户端鼠标在世界里的坐标（主机拿它当 P2 炮塔目标） */
+    float    ax, ay;         /* 移动输入 -1..1 */
+    int      fire;           /* 1 = 开火键按住 */
+    unsigned ammoSeq;        /* 按 X 切弹种的累计次数（带序号，丢包也不丢事件） */
+    unsigned specSeq;        /* 按 1-8 换车的累计次数 */
+    unsigned char specVal;   /* 要换的车 0..7 */
+    unsigned restartSeq;     /* 按 R 重开的累计次数 */
+} NetInputState;
+static NetInputState g_netIn;
+
 static void reset_game(void);
 static void upd_bullet(Entity *e, float dt);
 static void upd_tank(Entity *e, float dt);
 static void upd_ally(Entity *e, float dt);
 static void player_switch_vehicle(int spec);
+static void player_switch_vehicle_pid(int pid, int spec);
 static void render_menu(void);
 static void upd_plane_player(Entity *e, float dt);
 static void upd_plane_enemy(Entity *e, float dt);
@@ -1999,12 +2054,16 @@ static void upd_player(Entity *e, float dt)
     /* 两个玩家的按键互不抢：
      *   P1：W A S D 移动，鼠标瞄准，鼠标左键 / 空格 开火
      *   P2：↑ ↓ ← → 移动（炮塔跟着移动方向转），回车 开火
-     * 单人模式下方向键也归 P1 用（和原版一样） */
+     * 单人模式下方向键也归 P1 用（和原版一样）
+     * 4.6 在线联机：主机端的 P2 由网络输入驱动（客户端发来的 WASD + 鼠标瞄准 + 开火） */
     if (pid == 0) {
         if (key_down('A') || (g_numPlayers < 2 && key_down(VK_LEFT)))  ax -= 1.0f;
         if (key_down('D') || (g_numPlayers < 2 && key_down(VK_RIGHT))) ax += 1.0f;
         if (key_down('W') || (g_numPlayers < 2 && key_down(VK_UP)))    ay -= 1.0f;
         if (key_down('S') || (g_numPlayers < 2 && key_down(VK_DOWN)))  ay += 1.0f;
+    } else if (g_netMode == NET_HOST) {
+        ax = g_netIn.ax;
+        ay = g_netIn.ay;
     } else {
         if (key_down(VK_LEFT))  ax -= 1.0f;
         if (key_down(VK_RIGHT)) ax += 1.0f;
@@ -2077,6 +2136,12 @@ static void upd_player(Entity *e, float dt)
         e->aim = angle_lerp(e->aim, g_aim,
                             clampf(dt * (mod_ok(e, MOD_TURRET) ? 24.0f : 2.2f), 0.0f, 1.0f));
         fireHeld = g_mouseDown || key_down(VK_SPACE);
+    } else if (g_netMode == NET_HOST) {
+        /* 在线联机：P2 炮塔跟客户端鼠标（世界坐标）转，鼠标左键开火 */
+        g_aim = atan2f(g_netIn.aimY - e->y, g_netIn.aimX - e->x);
+        e->aim = angle_lerp(e->aim, g_aim,
+                            clampf(dt * (mod_ok(e, MOD_TURRET) ? 24.0f : 2.2f), 0.0f, 1.0f));
+        fireHeld = g_netIn.fire;
     } else {
         if (l > 0.0f) {
             float moveDir = atan2f(ay, ax);
@@ -3159,33 +3224,39 @@ static void reset_game(void)
 }
 
 /* 玩家换车：按 1/2/3/4/5 切换 轻/中/重/狙/步战车（只切 P1）。
- * 当前血量百分比保留（不会靠换车回满血），新载具的 5 个模块完好 */
-static void player_switch_vehicle(int spec)
+ * 当前血量百分比保留（不会靠换车回满血），新载具的 5 个模块完好
+ * 4.6：pid 参数化，在线联机时主机也能替客户端（P2）换车 */
+static void player_switch_vehicle_pid(int pid, int spec)
 {
-    Entity *p = g_player;
+    Entity *p = (pid >= 0 && pid < MAX_PLAYERS) ? g_players[pid] : NULL;
     float ratio;
     char buf[48];
 
-    if (!p || !p->active || g_state != 0) return;
+    if (!p || !p->active || p->type != T_PLAYER || g_state != 0) return;
     if (spec < 0 || spec >= VEHICLE_COUNT || spec == p->spec) return;
 
-    ratio = (g_pMaxHp[0] > 0) ? (float)g_pHp[0] / (float)g_pMaxHp[0] : 1.0f;
+    ratio = (g_pMaxHp[pid] > 0) ? (float)g_pHp[pid] / (float)g_pMaxHp[pid] : 1.0f;
     p->spec = spec;
     p->r = g_specs[spec].radius;
-    g_pMaxHp[0] = (int)g_playerSpecs[spec].hp;
-    g_pHp[0] = (int)((float)g_pMaxHp[0] * ratio + 0.5f);
-    if (g_pHp[0] < 1) g_pHp[0] = 1;
-    if (g_pHp[0] > g_pMaxHp[0]) g_pHp[0] = g_pMaxHp[0];
-    p->maxHp = g_pMaxHp[0];
-    p->hp = g_pHp[0];
+    g_pMaxHp[pid] = (int)g_playerSpecs[spec].hp;
+    g_pHp[pid] = (int)((float)g_pMaxHp[pid] * ratio + 0.5f);
+    if (g_pHp[pid] < 1) g_pHp[pid] = 1;
+    if (g_pHp[pid] > g_pMaxHp[pid]) g_pHp[pid] = g_pMaxHp[pid];
+    p->maxHp = g_pMaxHp[pid];
+    p->hp = g_pHp[pid];
     p->cooldown = 0.25f;             /* 换车后炮闩稍等一下，免得瞬间连射 */
     p->vx *= 0.4f;
     p->vy *= 0.4f;
-    modules_init(p, (float)g_pMaxHp[0]);
+    modules_init(p, (float)g_pMaxHp[pid]);
     resolve_walls(p);
 
     snprintf(buf, sizeof(buf), "SWITCHED TO %s", g_specs[spec].name);
     module_notice(p, buf, COLOR_ACCENT);
+}
+
+static void player_switch_vehicle(int spec)
+{
+    player_switch_vehicle_pid(0, spec);
 }
 
 /* ======================= 9.7 飞机 / 防空车 / 空战 ======================== */
@@ -4035,6 +4106,983 @@ static void update_all(float dt)
     }
 
     camera_update(dt);
+}
+
+/* ======================= 10.5 在线联机（4.6 新增） ========================
+ * 架构：主机权威（Host Authoritative）
+ *   房主（主机）= P1，在自己电脑上跑完整的游戏逻辑；
+ *   加入者（客户端）= P2，只把 WASD / 鼠标瞄准 / 开火 / 切弹种 / 换车 发给主机，
+ *   主机每秒 30 次回发一张整张战场快照（全部实体、子弹、残骸、粒子、HUD 数据），
+ *   客户端拿到快照直接画出来（不做本地模拟，所以两边战场永远一致，不会不同步）。
+ * 传输：UDP（Winsock2，链接 -lws2_32），默认端口 47615。
+ *   同一 WiFi / 局域网：主机在大厅广播房间信标，加入界面会自动发现。
+ *   外网：房主在路由器上把 UDP 47615 映射到自己电脑，加入者手输房主公网 IP。
+ * ========================================================================= */
+
+#define NET_PORT            47615
+#define NET_MAGIC           0x3436454Du    /* 'M''E''4''6' */
+#define NET_VER             1u
+#define NET_MAX_PACKET      60000
+#define NET_MAX_SEND_ENTS   96
+#define NET_MAX_SEND_PARS   420
+#define NET_STATE_DT        (1.0f / 30.0f)
+#define NET_FX_RESERVE      ((int)(sizeof(Ring) * MAX_RINGS + sizeof(FloatText) * MAX_FLOATS + sizeof(Wreck) * MAX_WRECKS) + 16)
+
+enum { PKT_JOIN = 1, PKT_WELCOME, PKT_REJECT, PKT_BEACON, PKT_INPUT, PKT_STATE, PKT_BYE };
+
+typedef struct { unsigned magic, type, seq; } NetHdr;
+typedef struct { NetHdr h; unsigned ver; char name[16]; } NetJoinPkt;
+typedef struct { NetHdr h; unsigned ver; int levelIdx; int yourPid; char hostName[16]; } NetWelcomePkt;
+typedef struct { NetHdr h; char reason[64]; } NetRejectPkt;
+typedef struct { NetHdr h; char text[64]; int inGame; int levelIdx; } NetBeaconPkt;
+typedef struct { NetHdr h; unsigned seq; NetInputState in; } NetInputPkt;
+typedef struct { NetHdr h; } NetByePkt;
+
+typedef struct {
+    int    idx;            /* 在 g_ent[] 里的下标 */
+    Entity e;              /* e.update 槽里放的是函数编号，不传真实指针（防跨机地址不同） */
+} NetEnt;
+
+typedef struct {
+    float    x, y, size, life, maxLife;
+    unsigned color;
+} NetPar;
+
+typedef struct {
+    float time;
+    float camX, camY;
+    float shakeX, shakeY, flash;
+    int   score, kills, state, gameMode, numPlayers, levelIdx, planeSel;
+    int   airSupport, airTier;
+    float supCd, enemySpawnT, airSpawnT, patrolRespawnT;
+    int   pHp[MAX_PLAYERS], pMaxHp[MAX_PLAYERS], pAmmo[MAX_PLAYERS];
+    float pNoticeT[MAX_PLAYERS];
+    unsigned pNoticeCol[MAX_PLAYERS];
+    char  pNotice[MAX_PLAYERS][48];
+    float allyDeadT[MAX_ALLIES];
+    int   allyEnabled, enemyMax;
+    int   playerIdx[MAX_PLAYERS];
+    int   allyIdx[MAX_ALLIES];
+    int   airPlayerIdx, supPlaneIdx;
+    unsigned ackInputSeq, ackAmmoSeq, ackSpecSeq, ackRestartSeq;
+    int   entN, parN;
+} NetStateHdr;
+
+static SOCKET g_netSock = INVALID_SOCKET;
+static struct sockaddr_in g_netPeerAddr;      /* 主机：客户端地址；客户端：主机地址 */
+static int      g_netPeerKnown;
+static int      g_netWsaReady;
+static unsigned g_netSeqOut;
+static unsigned g_netAckInSeq;                /* 主机：客户端最新输入序号（回给客户端算延迟） */
+static unsigned g_netSeenAmmo, g_netSeenSpec, g_netSeenRestart;          /* 主机：已执行的客户端事件计数 */
+static unsigned g_netCliAmmoSeq, g_netCliSpecSeq, g_netCliRestartSeq;    /* 客户端：本地事件累计计数 */
+static int      g_netCliSpecVal;
+static float    g_netCliRecvT;                /* 客户端：离上次收到主机快照过了多久 */
+static float    g_netInputT;                  /* 主机：离上次收到客户端输入过了多久 */
+static float    g_netSendAcc;
+static unsigned g_netLastAckIn;               /* 客户端：最近一次主机确认的输入序号 */
+static double   g_netSentTime[64];
+static unsigned g_netSentSeq[64];
+static int      g_netLog;
+static int      g_netLogN;
+
+/* 在线子菜单 / 建房大厅 / 加入界面用到的状态 */
+static int    g_onlineSel;
+static char   g_netHostErr[96];
+static float  g_netHostBeaconT;
+static int    g_netJoinState;                 /* 0 输入 IP，1 正在连接，2 连接失败 */
+static float  g_netJoinT, g_netJoinSendT;
+static char   g_netJoinMsg[160];
+static struct sockaddr_in g_netJoinTarget;
+static int    g_netAutoJoin;
+static int    g_netDiscOk;                    /* 1 = 收到过局域网房间信标 */
+static char   g_netDiscIp[32];
+static int    g_netDiscInGame;
+static int    g_netDiscIdx;
+static unsigned char g_netSendBuf[NET_MAX_PACKET];
+
+static void net_log(const char *tag, const char *fmt, ...)
+{
+    char path[300];
+    const char *tmp;
+    FILE *f;
+    va_list ap;
+    if (!g_netLog) return;
+    tmp = getenv("TEMP");
+    if (!tmp) tmp = ".";
+    snprintf(path, sizeof(path), "%s\\minien_net_%s.log", tmp, tag);
+    f = fopen(path, "a");
+    if (!f) return;
+    fprintf(f, "[%s] ", tag);
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fclose(f);
+}
+
+/* ---------- 10.5.1 实体回调函数编号（不传指针，跨机器安全） ---------- */
+static const UpdateFn g_netFnTab[] = {
+    NULL, upd_player, upd_tank, upd_ally, upd_bullet,
+    upd_plane_player, upd_plane_enemy, upd_plane_patrol, upd_spaa, upd_bomb
+};
+#define NET_FN_COUNT ((int)(sizeof(g_netFnTab) / sizeof(g_netFnTab[0])))
+
+typedef union { UpdateFn fn; unsigned char b[sizeof(UpdateFn)]; } NetFnBits;
+
+/* 把一个“假指针”的编号写到实体回调槽里（只在快照副本上用，别拿去调） */
+static unsigned char net_ent_get_fn(const Entity *e)
+{
+    NetFnBits u;
+    u.fn = e->update;
+    return u.b[0];
+}
+
+static unsigned char net_fn_to_id(UpdateFn f)
+{
+    int i;
+    if (!f) return 0;
+    for (i = 1; i < NET_FN_COUNT; i++)
+        if (g_netFnTab[i] == f) return (unsigned char)i;
+    return 0;
+}
+
+static UpdateFn net_id_to_fn(unsigned char id)
+{
+    return (id < NET_FN_COUNT) ? g_netFnTab[id] : NULL;
+}
+
+static int net_ent_index(const Entity *e)
+{
+    if (!e) return -1;
+    if (e < &g_ent[0] || e >= &g_ent[MAX_ENTITIES]) return -1;
+    return (int)(e - &g_ent[0]);
+}
+
+/* ---------- 10.5.2 Winsock 小工具 ---------- */
+static int net_wsa_start(void)
+{
+    WSADATA wd;
+    if (g_netWsaReady) return 1;
+    if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) return 0;
+    g_netWsaReady = 1;
+    return 1;
+}
+
+static void net_sock_close(void)
+{
+    if (g_netSock != INVALID_SOCKET) {
+        closesocket(g_netSock);
+        g_netSock = INVALID_SOCKET;
+    }
+}
+
+static void net_sock_nonblock(SOCKET s, int broadcast)
+{
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    if (broadcast) {
+        BOOL b = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char *)&b, sizeof(b));
+    }
+}
+
+static int net_sock_sendto(SOCKET s, const void *buf, int len, const struct sockaddr_in *to)
+{
+    if (s == INVALID_SOCKET) return -1;
+    return (int)sendto(s, (const char *)buf, len, 0, (const struct sockaddr *)to, sizeof(*to));
+}
+
+/* 解析 "1.2.3.4" 或 "1.2.3.4:端口" */
+static int net_parse_ip(const char *str, struct sockaddr_in *out, unsigned short defPort)
+{
+    char host[64];
+    const char *colon = strchr(str, ':');
+    size_t n = colon ? (size_t)(colon - str) : strlen(str);
+    if (n == 0 || n >= sizeof(host)) return 0;
+    memcpy(host, str, n);
+    host[n] = '\0';
+    memset(out, 0, sizeof(*out));
+    out->sin_family = AF_INET;
+    out->sin_port = htons(colon ? (unsigned short)atoi(colon + 1) : defPort);
+    return inet_pton(AF_INET, host, &out->sin_addr) == 1;
+}
+
+/* 本机局域网 IP 列表（建房大厅里显示给房主看，好告诉队友） */
+static int net_local_ips(char ips[][32], int max)
+{
+    char host[256];
+    struct addrinfo hints, *res = NULL, *p;
+    int n = 0;
+    if (gethostname(host, sizeof(host)) != 0) return 0;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0) return 0;
+    for (p = res; p && n < max; p = p->ai_next) {
+        char buf[32];
+        const struct sockaddr_in *sa = (const struct sockaddr_in *)p->ai_addr;
+        int k, dup = 0;
+        if (!sa || !inet_ntop(AF_INET, &sa->sin_addr, buf, sizeof(buf))) continue;
+        if (strncmp(buf, "127.", 4) == 0) continue;
+        for (k = 0; k < n; k++) if (strcmp(ips[k], buf) == 0) dup = 1;
+        if (!dup) {
+            int blen = (int)strlen(buf);
+            if (blen > 31) blen = 31;
+            memcpy(ips[n], buf, (size_t)blen);
+            ips[n][blen] = '\0';
+            n++;
+        }
+    }
+    freeaddrinfo(res);
+    return n;
+}
+
+/* ---------- 10.5.3 快照打包（主机） / 还原（客户端） ---------- */
+static int net_build_state(unsigned char *buf, int cap)
+{
+    NetStateHdr st;
+    NetHdr h;
+    NetEnt *ents;
+    NetPar *pars;
+    int i, off, nEnt = 0, nPar = 0;
+
+    if (cap < (int)(sizeof(NetHdr) + sizeof(NetStateHdr)) + 16) return 0;
+    memset(&st, 0, sizeof(st));
+    st.time = g_time;
+    st.camX = g_camX; st.camY = g_camY;
+    st.shakeX = g_shakeX; st.shakeY = g_shakeY; st.flash = g_flash;
+    st.score = g_score; st.kills = g_kills; st.state = g_state;
+    st.gameMode = g_gameMode; st.numPlayers = g_numPlayers; st.levelIdx = g_levelIdx;
+    st.planeSel = g_planeSel; st.airSupport = g_airSupport; st.airTier = g_airTier;
+    st.supCd = g_supCd; st.enemySpawnT = g_enemySpawnT;
+    st.airSpawnT = g_airSpawnT; st.patrolRespawnT = g_patrolRespawnT;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        st.pHp[i] = g_pHp[i]; st.pMaxHp[i] = g_pMaxHp[i]; st.pAmmo[i] = g_pAmmo[i];
+        st.pNoticeT[i] = g_pNoticeT[i]; st.pNoticeCol[i] = g_pNoticeCol[i];
+        memcpy(st.pNotice[i], g_pNotice[i], sizeof(st.pNotice[i]));
+        st.pNotice[i][sizeof(st.pNotice[i]) - 1] = '\0';
+        st.playerIdx[i] = net_ent_index(g_players[i]);
+    }
+    for (i = 0; i < MAX_ALLIES; i++) {
+        st.allyDeadT[i] = g_allyDeadT[i];
+        st.allyIdx[i] = net_ent_index(g_allies[i]);
+    }
+    st.airPlayerIdx = net_ent_index(g_airPlayer);
+    st.supPlaneIdx  = net_ent_index(g_supPlane);
+    st.allyEnabled = g_allyEnabled;
+    st.enemyMax = g_enemyMax;
+    st.ackInputSeq = g_netAckInSeq;
+    st.ackAmmoSeq = g_netSeenAmmo;
+    st.ackSpecSeq = g_netSeenSpec;
+    st.ackRestartSeq = g_netSeenRestart;
+
+    /* 实体段：按 8 字节对齐后放 NetEnt */
+    off = (int)(sizeof(NetHdr) + sizeof(NetStateHdr));
+    off = (off + 7) & ~7;
+    ents = (NetEnt *)(void *)(buf + off);
+    for (i = 0; i < MAX_ENTITIES && nEnt < NET_MAX_SEND_ENTS; i++) {
+        const Entity *e = &g_ent[i];
+        if (!e->active) continue;
+        if (off + (nEnt + 1) * (int)sizeof(NetEnt) + NET_FX_RESERVE + (int)sizeof(NetPar) > cap) break;
+        ents[nEnt].idx = i;
+        ents[nEnt].e = *e;
+        {
+            NetFnBits u;
+            memset(&u, 0, sizeof(u));
+            u.b[0] = net_fn_to_id(e->update);
+            ents[nEnt].e.update = u.fn;
+        }
+        nEnt++;
+    }
+    off += nEnt * (int)sizeof(NetEnt);
+
+    /* 粒子段：只发还活着的，字段压成 24 字节一条 */
+    pars = (NetPar *)(void *)(buf + off);
+    for (i = 0; i < MAX_PARTICLES && nPar < NET_MAX_SEND_PARS; i++) {
+        const Particle *p = &g_par[i];
+        if (!p->active) continue;
+        if (off + (nPar + 1) * (int)sizeof(NetPar) + NET_FX_RESERVE > cap) break;
+        pars[nPar].x = p->x; pars[nPar].y = p->y;
+        pars[nPar].size = p->size;
+        pars[nPar].life = p->life; pars[nPar].maxLife = p->maxLife;
+        pars[nPar].color = p->color;
+        nPar++;
+    }
+    off += nPar * (int)sizeof(NetPar);
+
+    /* 光环 / 飘字 / 残骸：数量很少，整块照抄 */
+    if (off + NET_FX_RESERVE > cap) return 0;
+    memcpy(buf + off, g_ring, sizeof(g_ring)); off += (int)sizeof(g_ring);
+    memcpy(buf + off, g_flt,  sizeof(g_flt));  off += (int)sizeof(g_flt);
+    memcpy(buf + off, g_wreck, sizeof(g_wreck)); off += (int)sizeof(g_wreck);
+
+    st.entN = nEnt;
+    st.parN = nPar;
+    h.magic = NET_MAGIC; h.type = PKT_STATE; h.seq = ++g_netSeqOut;
+    memcpy(buf, &h, sizeof(h));
+    memcpy(buf + sizeof(NetHdr), &st, sizeof(st));
+    return off;
+}
+
+static int net_apply_state(const unsigned char *buf, int len)
+{
+    NetHdr h;
+    NetStateHdr st;
+    int off, i;
+
+    if (len < (int)(sizeof(NetHdr) + sizeof(NetStateHdr))) return 0;
+    memcpy(&h, buf, sizeof(h));
+    if (h.magic != NET_MAGIC || h.type != PKT_STATE) return 0;
+    memcpy(&st, buf + sizeof(NetHdr), sizeof(st));
+
+    /* 1) 地图编号变了就本地按同一份数据重铺地图（同一张地图生成结果完全一样） */
+    if (!g_level || st.levelIdx != g_levelIdx) {
+        if (st.levelIdx >= 0 && st.levelIdx < LEVEL_COUNT) g_levelIdx = st.levelIdx;
+        level_select(g_levelIdx);
+        g_rng = 20260101u + (unsigned)g_levelIdx * 7919u;
+        build_world();
+    }
+
+    /* 2) 实体表整个重填 */
+    memset(g_ent, 0, sizeof(g_ent));
+    g_entCount = 0;
+    off = (int)(sizeof(NetHdr) + sizeof(NetStateHdr));
+    off = (off + 7) & ~7;
+    if (st.entN < 0 || st.entN > MAX_ENTITIES || off + st.entN * (int)sizeof(NetEnt) > len) return 0;
+    for (i = 0; i < st.entN; i++) {
+        NetEnt ne;
+        memcpy(&ne, buf + off, sizeof(ne));
+        off += (int)sizeof(NetEnt);
+        if (ne.idx < 0 || ne.idx >= MAX_ENTITIES) continue;
+        {
+            unsigned char fid = net_ent_get_fn(&ne.e);
+            g_ent[ne.idx] = ne.e;
+            g_ent[ne.idx].update = net_id_to_fn(fid);   /* 编号换回本机真实函数指针 */
+        }
+        if (g_ent[ne.idx].active) g_entCount++;
+    }
+
+    /* 3) 粒子 */
+    memset(g_par, 0, sizeof(g_par));
+    if (st.parN < 0 || st.parN > MAX_PARTICLES || off + st.parN * (int)sizeof(NetPar) > len) return 0;
+    for (i = 0; i < st.parN; i++) {
+        NetPar np;
+        memcpy(&np, buf + off, sizeof(np));
+        off += (int)sizeof(NetPar);
+        g_par[i].active = 1;
+        g_par[i].x = np.x; g_par[i].y = np.y;
+        g_par[i].vx = 0.0f; g_par[i].vy = 0.0f;
+        g_par[i].life = np.life; g_par[i].maxLife = np.maxLife;
+        g_par[i].size = np.size; g_par[i].gravity = 0.0f;
+        g_par[i].color = np.color;
+    }
+
+    /* 4) 光环 / 飘字 / 残骸 */
+    if (off + (int)(sizeof(g_ring) + sizeof(g_flt) + sizeof(g_wreck)) > len) return 0;
+    memcpy(g_ring, buf + off, sizeof(g_ring)); off += (int)sizeof(g_ring);
+    memcpy(g_flt,  buf + off, sizeof(g_flt));  off += (int)sizeof(g_flt);
+    memcpy(g_wreck, buf + off, sizeof(g_wreck)); off += (int)sizeof(g_wreck);
+
+    /* 5) 指针按编号重建 */
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        int idx = st.playerIdx[i];
+        g_players[i] = (idx >= 0 && idx < MAX_ENTITIES) ? &g_ent[idx] : NULL;
+    }
+    g_player = g_players[0];
+    for (i = 0; i < MAX_ALLIES; i++) {
+        int idx = st.allyIdx[i];
+        g_allies[i] = (idx >= 0 && idx < MAX_ENTITIES) ? &g_ent[idx] : NULL;
+    }
+    g_airPlayer = (st.airPlayerIdx >= 0 && st.airPlayerIdx < MAX_ENTITIES) ? &g_ent[st.airPlayerIdx] : NULL;
+    g_supPlane  = (st.supPlaneIdx  >= 0 && st.supPlaneIdx  < MAX_ENTITIES) ? &g_ent[st.supPlaneIdx]  : NULL;
+
+    /* 6) 标量 / HUD 数据 */
+    g_time = st.time;
+    g_camX = st.camX; g_camY = st.camY;
+    g_shakeX = st.shakeX; g_shakeY = st.shakeY; g_flash = st.flash;
+    g_score = st.score; g_kills = st.kills; g_state = st.state;
+    g_gameMode = st.gameMode; g_numPlayers = st.numPlayers;
+    g_planeSel = st.planeSel; g_airSupport = st.airSupport; g_airTier = st.airTier;
+    g_supCd = st.supCd; g_enemySpawnT = st.enemySpawnT;
+    g_airSpawnT = st.airSpawnT; g_patrolRespawnT = st.patrolRespawnT;
+    for (i = 0; i < MAX_PLAYERS; i++) {
+        g_pHp[i] = st.pHp[i]; g_pMaxHp[i] = st.pMaxHp[i]; g_pAmmo[i] = st.pAmmo[i];
+        g_pNoticeT[i] = st.pNoticeT[i]; g_pNoticeCol[i] = st.pNoticeCol[i];
+        memcpy(g_pNotice[i], st.pNotice[i], sizeof(g_pNotice[i]));
+        g_pNotice[i][sizeof(g_pNotice[i]) - 1] = '\0';
+    }
+    for (i = 0; i < MAX_ALLIES; i++) g_allyDeadT[i] = st.allyDeadT[i];
+    g_allyEnabled = st.allyEnabled; g_enemyMax = st.enemyMax;
+    g_netLastAckIn = st.ackInputSeq;
+    return 1;
+}
+
+/* ---------- 10.5.4 主机（房主）端 ---------- */
+static void net_send_state(void)
+{
+    int len;
+    if (g_netSock == INVALID_SOCKET || !g_netPeerKnown) return;
+    len = net_build_state(g_netSendBuf, NET_MAX_PACKET);
+    if (len <= 0) return;
+    net_sock_sendto(g_netSock, g_netSendBuf, len, &g_netPeerAddr);
+    g_netLogN++;
+    if (g_netLog && g_netLogN % 30 == 0) {
+        NetStateHdr st;
+        memcpy(&st, g_netSendBuf + sizeof(NetHdr), sizeof(st));
+        net_log("host", "state seq=%u size=%d ents=%d pars=%d\n", g_netSeqOut, len, st.entN, st.parN);
+    }
+}
+
+static void net_host_send_beacon(void)
+{
+    NetBeaconPkt b;
+    struct sockaddr_in to;
+    if (g_netSock == INVALID_SOCKET) return;
+    memset(&b, 0, sizeof(b));
+    b.h.magic = NET_MAGIC;
+    b.h.type = PKT_BEACON;
+    b.h.seq = ++g_netSeqOut;
+    strncpy(b.text, "MiniEngine 4.6 room", sizeof(b.text) - 1);
+    b.inGame = (g_menu == 0 && g_netMode == NET_HOST) ? 1 : 0;
+    b.levelIdx = g_levelIdx;
+    memset(&to, 0, sizeof(to));
+    to.sin_family = AF_INET;
+    to.sin_port = htons(NET_PORT);
+    to.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    net_sock_sendto(g_netSock, &b, sizeof(b), &to);
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    net_sock_sendto(g_netSock, &b, sizeof(b), &to);
+}
+
+static int net_host_open(unsigned short port)
+{
+    struct sockaddr_in a;
+    if (!net_wsa_start()) return 0;
+    net_sock_close();
+    g_netSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (g_netSock == INVALID_SOCKET) return 0;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    a.sin_port = htons(port);
+    if (bind(g_netSock, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        net_sock_close();
+        return 0;
+    }
+    net_sock_nonblock(g_netSock, 1);
+    g_netPeerKnown = 0;
+    g_netSeqOut = 0;
+    return 1;
+}
+
+/* 主机把客户端输入包应用到自己这场游戏里（P2 的坦克） */
+static void net_host_apply_input(unsigned seq, const NetInputState *in)
+{
+    g_netIn.ax = clampf(in->ax, -1.0f, 1.0f);
+    g_netIn.ay = clampf(in->ay, -1.0f, 1.0f);
+    g_netIn.fire = in->fire ? 1 : 0;
+    if (g_level && in->aimX >= 0.0f && in->aimX <= g_level->worldW &&
+                   in->aimY >= 0.0f && in->aimY <= g_level->worldH) {
+        g_netIn.aimX = in->aimX;
+        g_netIn.aimY = in->aimY;
+    }
+    g_netAckInSeq = seq;
+    g_netInputT = 0.0f;
+    if (in->ammoSeq != g_netSeenAmmo) {
+        int am;
+        g_netSeenAmmo = in->ammoSeq;
+        am = (g_pAmmo[1] + 1) % AMMO_COUNT;
+        g_pAmmo[1] = am;
+        snprintf(g_pNotice[1], sizeof(g_pNotice[1]), "AMMO: %s", g_ammo[am].name);
+        g_pNoticeT[1] = 1.3f;
+        g_pNoticeCol[1] = g_ammo[am].color;
+    }
+    if (in->specSeq != g_netSeenSpec) {
+        g_netSeenSpec = in->specSeq;
+        player_switch_vehicle_pid(1, (int)in->specVal);
+    }
+    if (in->restartSeq != g_netSeenRestart) {
+        g_netSeenRestart = in->restartSeq;
+        reset_game();
+    }
+}
+
+/* 每帧（逻辑步）调用：把客户端发来的输入包全收下来 */
+static void net_host_poll_input(void)
+{
+    unsigned char buf[1024];
+    struct sockaddr_in from;
+    int fromLen, n;
+    if (g_netSock == INVALID_SOCKET) return;
+    for (;;) {
+        NetHdr h;
+        fromLen = (int)sizeof(from);
+        n = (int)recvfrom(g_netSock, (char *)buf, (int)sizeof(buf), 0, (struct sockaddr *)&from, &fromLen);
+        if (n <= 0) break;
+        if (n < (int)sizeof(NetHdr)) continue;
+        memcpy(&h, buf, sizeof(h));
+        if (h.magic != NET_MAGIC) continue;
+        if (!g_netPeerKnown) continue;
+        if (from.sin_addr.s_addr != g_netPeerAddr.sin_addr.s_addr) continue;
+        if (h.type == PKT_INPUT && n >= (int)sizeof(NetInputPkt)) {
+            NetInputPkt pkt;
+            memcpy(&pkt, buf, sizeof(pkt));
+            net_host_apply_input(pkt.seq, &pkt.in);
+        } else if (h.type == PKT_BYE) {
+            g_netHasPeer = 0;
+            g_netPeerLost = 1;
+            g_netIn.ax = g_netIn.ay = 0.0f;
+            g_netIn.fire = 0;
+            snprintf(g_netLostMsg, sizeof(g_netLostMsg), "CLIENT LEFT - press M to return to menu");
+            net_log("host", "client sent BYE\n");
+        }
+    }
+}
+
+/* 每个固定逻辑步后调用：攒到 1/30 秒就发一张快照；顺便检查客户端是不是掉线了 */
+static void net_host_tick(float dt)
+{
+    if (g_netSock == INVALID_SOCKET) return;
+    if (g_netHasPeer) {
+        g_netInputT += dt;
+        if (g_netInputT > 6.0f) {
+            g_netHasPeer = 0;
+            g_netPeerLost = 1;
+            g_netIn.ax = g_netIn.ay = 0.0f;
+            g_netIn.fire = 0;
+            snprintf(g_netLostMsg, sizeof(g_netLostMsg), "CLIENT TIMEOUT - press M to return to menu");
+            net_log("host", "client timeout\n");
+        }
+    }
+    g_netSendAcc += dt;
+    if (g_netSendAcc >= NET_STATE_DT) {
+        g_netSendAcc = 0.0f;
+        net_send_state();
+    }
+}
+
+/* 建房大厅收到 JOIN：回 WELCOME，开一局双人游戏，自己当 P1 */
+static void net_host_accept_client(const struct sockaddr_in *from)
+{
+    NetWelcomePkt w;
+    char ip[32];
+    g_netPeerAddr = *from;
+    g_netPeerKnown = 1;
+    g_netHasPeer = 1;
+    g_netPeerLost = 0;
+    g_netLostMsg[0] = '\0';
+    g_netAckInSeq = 0;
+    g_netSeenAmmo = g_netSeenSpec = g_netSeenRestart = 0;
+    memset(&g_netIn, 0, sizeof(g_netIn));
+    g_netInputT = 0.0f;
+    g_netSendAcc = 0.0f;
+    g_netLogN = 0;
+
+    memset(&w, 0, sizeof(w));
+    w.h.magic = NET_MAGIC;
+    w.h.type = PKT_WELCOME;
+    w.h.seq = ++g_netSeqOut;
+    w.ver = NET_VER;
+    w.levelIdx = g_levelIdx;
+    w.yourPid = 1;
+    strncpy(w.hostName, "HOST", sizeof(w.hostName) - 1);
+    net_sock_sendto(g_netSock, &w, sizeof(w), &g_netPeerAddr);
+
+    g_gameMode = GM_TANK;
+    g_numPlayers = 2;
+    g_menu = 0;
+    reset_game();
+    g_netMode = NET_HOST;
+    net_send_state();
+    if (inet_ntop(AF_INET, &from->sin_addr, ip, sizeof(ip))) {
+        net_log("host", "client joined ip=%s port=%u -> level=%d\n", ip, (unsigned)ntohs(from->sin_port), g_levelIdx);
+    }
+}
+
+static void net_host_begin(void)
+{
+    g_netHostErr[0] = '\0';
+    if (!net_host_open(NET_PORT)) {
+        snprintf(g_netHostErr, sizeof(g_netHostErr), "创建房间失败：端口 %d 被占用（可能已经开了一个游戏窗口）", NET_PORT);
+        net_log("host", "host open failed\n");
+        return;
+    }
+    g_netMode = NET_HOST;
+    g_netHasPeer = 0;
+    g_netPeerKnown = 0;
+    g_netPeerLost = 0;
+    g_netHostBeaconT = 0.0f;
+    g_netTyping = 0;
+    g_netSeqOut = 0;
+    g_menu = 3;
+    net_host_send_beacon();
+    net_log("host", "room created port=%d\n", NET_PORT);
+}
+
+/* 建房大厅（g_menu==3）每帧调用 */
+static void net_host_wait_update(float dt)
+{
+    unsigned char buf[1024];
+    struct sockaddr_in from;
+    int fromLen, n;
+    if (g_netSock == INVALID_SOCKET) { g_menu = 2; return; }
+    for (;;) {
+        NetHdr h;
+        fromLen = (int)sizeof(from);
+        n = (int)recvfrom(g_netSock, (char *)buf, (int)sizeof(buf), 0, (struct sockaddr *)&from, &fromLen);
+        if (n <= 0) break;
+        if (n < (int)sizeof(NetHdr)) continue;
+        memcpy(&h, buf, sizeof(h));
+        if (h.magic != NET_MAGIC) continue;
+        if (h.type == PKT_JOIN && n >= (int)sizeof(NetJoinPkt)) {
+            NetJoinPkt j;
+            memcpy(&j, buf, sizeof(j));
+            if (j.ver != NET_VER) {
+                NetRejectPkt r;
+                memset(&r, 0, sizeof(r));
+                r.h.magic = NET_MAGIC;
+                r.h.type = PKT_REJECT;
+                r.h.seq = ++g_netSeqOut;
+                strncpy(r.reason, "VERSION MISMATCH", sizeof(r.reason) - 1);
+                net_sock_sendto(g_netSock, &r, sizeof(r), &from);
+                continue;
+            }
+            net_host_accept_client(&from);
+            return;
+        }
+    }
+    g_netHostBeaconT -= dt;
+    if (g_netHostBeaconT <= 0.0f) {
+        net_host_send_beacon();
+        g_netHostBeaconT = 0.4f;
+    }
+}
+
+/* 主机离开联机（按 M / 关窗口）：通知对方一声再关 socket */
+static void net_bye_send(void)
+{
+    NetByePkt b;
+    if (g_netSock == INVALID_SOCKET || !g_netPeerKnown) return;
+    memset(&b, 0, sizeof(b));
+    b.h.magic = NET_MAGIC;
+    b.h.type = PKT_BYE;
+    b.h.seq = ++g_netSeqOut;
+    net_sock_sendto(g_netSock, &b, sizeof(b), &g_netPeerAddr);
+}
+
+static void net_host_leave(void)
+{
+    net_bye_send();
+    net_sock_close();
+    g_netMode = NET_OFF;
+    g_netPeerKnown = 0;
+    g_netHasPeer = 0;
+    g_netPeerLost = 0;
+    g_netLostMsg[0] = '\0';
+    g_numPlayers = 1;
+    g_menu = 1;
+    g_menuSel = 0;
+    net_log("host", "room closed\n");
+}
+
+/* ---------- 10.5.5 客户端（加入者 = P2） ---------- */
+static void net_join_enter(void)
+{
+    struct sockaddr_in a;
+    int bound = 0;
+    g_netTyping = 1;
+    g_netJoinEnter = 0;
+    g_netJoinState = 0;
+    g_netJoinMsg[0] = '\0';
+    g_netJoinT = 0.0f;
+    g_netJoinSendT = 0.0f;
+    if (!net_wsa_start()) {
+        strncpy(g_netJoinMsg, "Winsock 初始化失败", sizeof(g_netJoinMsg) - 1);
+        g_menu = 4;
+        return;
+    }
+    net_sock_close();
+    g_netSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (g_netSock != INVALID_SOCKET) {
+        /* 先试绑 47615 端口：这样能收到局域网广播的房间信标（自动发现）；
+         * 同机双开时 47615 已被主机占用，就退而绑一个临时端口（手输 127.0.0.1 照样能连） */
+        memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_ANY);
+        a.sin_port = htons(NET_PORT);
+        if (bind(g_netSock, (struct sockaddr *)&a, sizeof(a)) == 0) bound = 1;
+        else {
+            a.sin_port = htons(0);
+            if (bind(g_netSock, (struct sockaddr *)&a, sizeof(a)) == 0) bound = 1;
+        }
+        if (!bound) { net_sock_close(); }
+        else net_sock_nonblock(g_netSock, 1);    /* 非阻塞：收包循环收空了就退出，不卡界面 */
+    }
+    /* IP 输入框默认值：上次发现过局域网房间就填它，否则填本机回环方便测试 */
+    if (g_netDiscOk) snprintf(g_netIpBuf, sizeof(g_netIpBuf), "%s", g_netDiscIp);
+    else snprintf(g_netIpBuf, sizeof(g_netIpBuf), "127.0.0.1");
+    g_netIpLen = (int)strlen(g_netIpBuf);
+    g_menu = 4;
+}
+
+static void net_client_enter_game(const NetWelcomePkt *w)
+{
+    g_netTyping = 0;
+    g_netJoinState = 0;
+    g_netPeerLost = 0;
+    g_netLostMsg[0] = '\0';
+    g_netSeqOut = 0;
+    g_netCliAmmoSeq = g_netCliSpecSeq = g_netCliRestartSeq = 0;
+    g_netCliSpecVal = 1;
+    g_netPing = 0.0f;
+    g_netLastAckIn = 0;
+    g_netCliRecvT = 0.0f;
+    g_netLogN = 0;
+    memset(g_netSentSeq, 0, sizeof(g_netSentSeq));
+    memset(g_netSentTime, 0, sizeof(g_netSentTime));
+    if (w->levelIdx >= 0 && w->levelIdx < LEVEL_COUNT) g_levelIdx = w->levelIdx;
+    g_gameMode = GM_TANK;
+    g_numPlayers = 2;
+    g_netMode = NET_CLIENT;
+    reset_game();                /* 本地先按同一张地图铺好，第一张快照马上覆盖状态 */
+    g_menu = 0;
+    net_log("client", "joined host level=%d\n", g_levelIdx);
+}
+
+/* 加入界面（g_menu==4）每帧调用：收信标/收 WELCOME/发 JOIN */
+static void net_join_update(float dt)
+{
+    unsigned char buf[2048];
+    struct sockaddr_in from;
+    int fromLen, n;
+    g_netTyping = 1;
+
+    if (g_netSock != INVALID_SOCKET) {
+        for (;;) {
+            NetHdr h;
+            fromLen = (int)sizeof(from);
+            n = (int)recvfrom(g_netSock, (char *)buf, (int)sizeof(buf), 0, (struct sockaddr *)&from, &fromLen);
+            if (n <= 0) break;
+            if (n < (int)sizeof(NetHdr)) continue;
+            memcpy(&h, buf, sizeof(h));
+            if (h.magic != NET_MAGIC) continue;
+            if (h.type == PKT_BEACON && n >= (int)sizeof(NetBeaconPkt)) {
+                NetBeaconPkt b;
+                char ip[32];
+                memcpy(&b, buf, sizeof(b));
+                if (inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip))) {
+                    if (!g_netDiscOk || strcmp(ip, g_netDiscIp) != 0) {
+                        g_netDiscOk = 1;
+                        snprintf(g_netDiscIp, sizeof(g_netDiscIp), "%s", ip);
+                        g_netDiscInGame = b.inGame;
+                        g_netDiscIdx = b.levelIdx;
+                    }
+                }
+            } else if (h.type == PKT_WELCOME && n >= (int)sizeof(NetWelcomePkt) && g_netJoinState == 1) {
+                NetWelcomePkt w;
+                memcpy(&w, buf, sizeof(w));
+                if (w.ver == NET_VER) {
+                    g_netPeerAddr = from;       /* 记住房主地址：之后输入包发给它、也只收它发来的快照 */
+                    g_netPeerKnown = 1;
+                    net_client_enter_game(&w);
+                    return;
+                }
+            } else if (h.type == PKT_REJECT && n >= (int)sizeof(NetRejectPkt)) {
+                NetRejectPkt r;
+                memcpy(&r, buf, sizeof(r));
+                g_netJoinState = 2;
+                snprintf(g_netJoinMsg, sizeof(g_netJoinMsg), "被房主拒绝：%.90s", r.reason);
+            }
+        }
+    }
+
+    if (g_netJoinState == 2 && (g_netJoinEnter || key_pressed(VK_RETURN))) {
+        /* 上次失败后按回车：清掉错误重新试一次 */
+        g_netJoinState = 0;
+        g_netJoinMsg[0] = '\0';
+    }
+    if (g_netJoinState == 0) {
+        if (g_netAutoJoin) {
+            g_netAutoJoin = 0;
+            g_netJoinEnter = 1;
+        }
+        if (key_pressed(VK_TAB) && g_netDiscOk) {
+            snprintf(g_netIpBuf, sizeof(g_netIpBuf), "%s", g_netDiscIp);
+            g_netIpLen = (int)strlen(g_netIpBuf);
+            snprintf(g_netJoinMsg, sizeof(g_netJoinMsg), "已填入局域网发现的房间 IP，回车连接");
+        }
+        if (g_netJoinEnter || key_pressed(VK_RETURN)) {
+            g_netJoinEnter = 0;
+            if (g_netSock == INVALID_SOCKET) {
+                snprintf(g_netJoinMsg, sizeof(g_netJoinMsg), "网络不可用，无法连接");
+            } else if (!net_parse_ip(g_netIpBuf, &g_netJoinTarget, NET_PORT)) {
+                snprintf(g_netJoinMsg, sizeof(g_netJoinMsg), "IP 格式不对，应该像 192.168.1.5（或 1.2.3.4:47615）");
+            } else {
+                g_netJoinState = 1;
+                g_netJoinT = 0.0f;
+                g_netJoinSendT = 0.0f;
+                snprintf(g_netJoinMsg, sizeof(g_netJoinMsg), "正在连接 %s ...", g_netIpBuf);
+                net_log("client", "trying to join %s\n", g_netIpBuf);
+            }
+        }
+    } else if (g_netJoinState == 1) {
+        g_netJoinT += dt;
+        g_netJoinSendT -= dt;
+        if (g_netJoinSendT <= 0.0f && g_netSock != INVALID_SOCKET) {
+            NetJoinPkt j;
+            memset(&j, 0, sizeof(j));
+            j.h.magic = NET_MAGIC;
+            j.h.type = PKT_JOIN;
+            j.h.seq = ++g_netSeqOut;
+            j.ver = NET_VER;
+            strncpy(j.name, "P2", sizeof(j.name) - 1);
+            net_sock_sendto(g_netSock, &j, sizeof(j), &g_netJoinTarget);
+            g_netJoinSendT = 0.25f;
+        }
+        if (g_netJoinT > 6.0f) {
+            g_netJoinState = 2;
+            snprintf(g_netJoinMsg, sizeof(g_netJoinMsg),
+                     "连接超时：确认房主已点“创建房间”、IP 没输错、Windows 防火墙已允许本游戏");
+            net_log("client", "join timeout\n");
+        }
+    }
+    g_netJoinEnter = 0;
+}
+
+/* 客户端每帧调用：收快照并套用；发现主机掉线就弹提示 */
+static void net_client_poll(float dt)
+{
+    unsigned char buf[NET_MAX_PACKET];
+    struct sockaddr_in from;
+    int fromLen, n;
+    g_netCliRecvT += dt;
+    if (g_netSock != INVALID_SOCKET) {
+        for (;;) {
+            NetHdr h;
+            fromLen = (int)sizeof(from);
+            n = (int)recvfrom(g_netSock, (char *)buf, (int)sizeof(buf), 0, (struct sockaddr *)&from, &fromLen);
+            if (n <= 0) break;
+            if (n < (int)sizeof(NetHdr)) continue;
+            memcpy(&h, buf, sizeof(h));
+            if (h.magic != NET_MAGIC) continue;
+            if (from.sin_addr.s_addr != g_netPeerAddr.sin_addr.s_addr) continue;
+            if (h.type == PKT_STATE) {
+                if (net_apply_state(buf, n)) {
+                    int slot = (int)(g_netLastAckIn & 63u);
+                    g_netCliRecvT = 0.0f;
+                    if (g_netLastAckIn != 0 && g_netSentSeq[slot] == g_netLastAckIn) {
+                        double rtt = (now_sec() - g_netSentTime[slot]) * 1000.0;
+                        if (rtt >= 0.0 && rtt < 3000.0) g_netPing = (float)rtt;
+                    }
+                    g_netLogN++;
+                    if (g_netLog && g_netLogN % 30 == 0) {
+                        NetStateHdr st;
+                        memcpy(&st, buf + sizeof(NetHdr), sizeof(st));
+                        net_log("client", "state seq=%u ents=%d pars=%d ping=%.1f hp1=%d\n",
+                                h.seq, st.entN, st.parN, g_netPing, st.pHp[1]);
+                    }
+                }
+            } else if (h.type == PKT_BYE) {
+                g_netPeerLost = 1;
+                snprintf(g_netLostMsg, sizeof(g_netLostMsg), "HOST LEFT - press M to return to menu");
+                net_log("client", "host sent BYE\n");
+            }
+        }
+    }
+    if (g_netCliRecvT > 5.0f && !g_netPeerLost) {
+        g_netPeerLost = 1;
+        snprintf(g_netLostMsg, sizeof(g_netLostMsg), "CONNECTION LOST - press M to return to menu");
+        net_log("client", "host timeout\n");
+    }
+}
+
+/* 客户端每帧调用：把本地按键/鼠标打包发给主机 */
+static void net_client_send_input(void)
+{
+    NetInputPkt p;
+    int slot;
+    if (g_netSock == INVALID_SOCKET) return;
+    memset(&p, 0, sizeof(p));
+    p.h.magic = NET_MAGIC;
+    p.h.type = PKT_INPUT;
+    p.seq = ++g_netSeqOut;
+    p.h.seq = p.seq;
+    p.in.ax = (float)(((key_down('D') || key_down(VK_RIGHT)) ? 1 : 0) - ((key_down('A') || key_down(VK_LEFT)) ? 1 : 0));
+    p.in.ay = (float)(((key_down('S') || key_down(VK_DOWN)) ? 1 : 0) - ((key_down('W') || key_down(VK_UP)) ? 1 : 0));
+    p.in.fire = (g_mouseDown || key_down(VK_SPACE)) ? 1 : 0;
+    p.in.aimX = (float)g_mouseX + g_camX;
+    p.in.aimY = (float)g_mouseY + g_camY;
+    p.in.ammoSeq = g_netCliAmmoSeq;
+    p.in.specSeq = g_netCliSpecSeq;
+    p.in.specVal = (unsigned char)g_netCliSpecVal;
+    p.in.restartSeq = g_netCliRestartSeq;
+    net_sock_sendto(g_netSock, &p, sizeof(p), &g_netPeerAddr);
+    slot = (int)(p.seq & 63u);
+    g_netSentTime[slot] = now_sec();
+    g_netSentSeq[slot] = p.seq;
+}
+
+static void net_client_leave(void)
+{
+    net_bye_send();
+    net_sock_close();
+    g_netMode = NET_OFF;
+    g_netTyping = 0;
+    g_netPeerLost = 0;
+    g_netLostMsg[0] = '\0';
+    g_numPlayers = 1;
+    g_state = 0;
+    g_menu = 1;
+    g_menuSel = 0;
+    net_log("client", "left game\n");
+}
+
+/* 从在线子菜单 / 大厅 / 加入界面按 ESC 返回上一级 */
+static void net_back_to_online_menu(void)
+{
+    net_sock_close();
+    g_netMode = NET_OFF;
+    g_netTyping = 0;
+    g_netPeerKnown = 0;
+    g_netHasPeer = 0;
+    g_menu = 2;
+    g_onlineSel = 0;
+}
+
+static void net_shutdown(void)
+{
+    net_bye_send();
+    net_sock_close();
+    if (g_netWsaReady) { WSACleanup(); g_netWsaReady = 0; }
+}
+
+/* 命令行（可选，给快速联机 / 自动测试用）：
+ *   game_engine.exe --host            启动直接建房
+ *   game_engine.exe --join 1.2.3.4    启动直接加入该 IP
+ *   --netlog                          把连接状态写到 %TEMP%\minien_net_host.log / minien_net_client.log */
+static void net_parse_cmdline(const char *cmd)
+{
+    if (!cmd) return;
+    if (strstr(cmd, "--netlog")) g_netLog = 1;
+    if (strstr(cmd, "--host")) {
+        net_host_begin();
+    } else {
+        const char *p = strstr(cmd, "--join");
+        if (p) {
+            char ip[40];
+            int k = 0;
+            p += 6;
+            while (*p == ' ') p++;
+            while (*p && *p != ' ' && *p != '"' && k < 39) ip[k++] = *p++;
+            ip[k] = '\0';
+            net_join_enter();
+            if (k > 0) {
+                snprintf(g_netIpBuf, sizeof(g_netIpBuf), "%s", ip);
+                g_netIpLen = (int)strlen(g_netIpBuf);
+            }
+            g_netAutoJoin = 1;
+        }
+    }
 }
 
 /* =========================== 11. 渲染场景 ================================ */
@@ -5457,7 +6505,15 @@ static void draw_hud(void)
             draw_text(20, 146, ab, RGB32(130, 200, 255), 0);
         }
 
-        draw_text(WIN_W - 300, 42, "P1 WASD+MOUSE  |  P2 ARROWS+ENTER", COLOR_DIM, 0);
+        if (g_netMode == NET_HOST) {
+            sprintf(buf, "ONLINE HOST  P1 YOU / P2 NET");
+            draw_text(660, 42, buf, RGB32(120, 240, 160), 0);
+        } else if (g_netMode == NET_CLIENT) {
+            sprintf(buf, "ONLINE P2  PING %.0fms", g_netPing);
+            draw_text(660, 42, buf, RGB32(120, 240, 160), 0);
+        } else {
+            draw_text(WIN_W - 300, 42, "P1 WASD+MOUSE  |  P2 ARROWS+ENTER", COLOR_DIM, 0);
+        }
 
         if (g_debug) {
             int tanks = 0, bul = 0, par = 0;
@@ -5471,7 +6527,12 @@ static void draw_hud(void)
                     g_fps, tanks, g_enemyMax, bul, par, g_wallCount, g_tuftCount, g_camX, g_camY);
             draw_text(20, WIN_H - 30, buf, COLOR_ACCENT, -1);
         } else {
-            sprintf(buf, "FPS %.1f   [TAB] map   [R] reset   [1-8] P1 vehicle   [X]/[.] ammo   [F] P1 air support   [M] menu   [F1] debug   [ESC] quit", g_fps);
+            if (g_netMode == NET_HOST)
+                sprintf(buf, "FPS %.1f   ONLINE HOST   [TAB] map   [R] reset   [1-8] P1 vehicle   [X] ammo   [F] air support   [M] leave room   [F1] debug", g_fps);
+            else if (g_netMode == NET_CLIENT)
+                sprintf(buf, "FPS %.1f   ONLINE P2   [WASD] move   [MOUSE] aim/fire   [1-8] vehicle   [X] ammo   [R] restart   [M] leave   [F1] debug", g_fps);
+            else
+                sprintf(buf, "FPS %.1f   [TAB] map   [R] reset   [1-8] P1 vehicle   [X]/[.] ammo   [F] P1 air support   [M] menu   [F1] debug   [ESC] quit", g_fps);
             draw_text(20, WIN_H - 30, buf, COLOR_DIM, 0);
         }
 
@@ -5727,21 +6788,58 @@ static void render(void)
     }
 
     draw_hud();
+
+    /* 4.6 在线联机：对方掉线 / 离开时的红色提示条 */
+    if (g_netPeerLost && g_netLostMsg[0]) {
+        int w = (int)strlen(g_netLostMsg) * 8 + 48;
+        fill_rect_blend(WIN_W / 2 - w / 2, 160, w, 44, RGB32(30, 6, 6), 0.84f);
+        rect_outline(WIN_W / 2 - w / 2, 160, w, 44, RGB32(255, 90, 90));
+        draw_text(WIN_W / 2 - (w - 48) / 2, 174, g_netLostMsg, RGB32(255, 196, 186), 0);
+    }
 }
 
 /* ---------- 11.5 主菜单 ---------- */
 
-/* 主界面：中文标题 + 两个大按钮（单机 / 双人） */
-static void render_menu(void)
+/* 把 UTF-8 字符串转成宽字符居中画出来（在线界面里动态拼接的中文提示用） */
+static void draw_utf8_w_c(int cx, int y, const char *s, unsigned col, int big)
 {
-    int x, y, k;
-    float pul = 0.5f + 0.5f * sinf((float)GetTickCount() * 0.004f);
+    wchar_t wbuf[256];
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, wbuf, 255);
+    if (n > 0) draw_text_w_c(cx, y, wbuf, col, big);
+}
 
-    /* 背景直接用当前地图的地面 + 压一层暗色，看着像游戏的标题页 */
+/* 菜单通用的暗色背景（用当前地图地面压暗当底图） */
+static void menu_backdrop(void)
+{
+    int x, y;
     draw_ground();
     for (y = 0; y < WIN_H; y++)
         for (x = 0; x < WIN_W; x++)
             blend_px(x, y, RGB32(8, 12, 18), 0.72f);
+}
+
+/* 菜单按钮（选中发光 + 左侧高亮条）；返回 sel 方便调用处写 */
+static void menu_button(int x, int y, int w, int h, int sel, const wchar_t *label, float pul)
+{
+    unsigned edge = sel ? RGB32(110, 240, 215) : RGB32(70, 82, 100);
+    unsigned bgc  = sel ? RGB32(26, 62, 70) : RGB32(20, 26, 36);
+    fill_rect(x, y, w, h, bgc);
+    if (sel) fill_rect(x, y, 10, h, RGB32(110, 240, 215));
+    rect_outline(x, y, w, h, edge);
+    if (sel) {
+        int a = (int)(40.0f + 60.0f * pul);
+        rect_outline(x - 3, y - 3, w + 6, h + 6, RGB32(a, 200, a + 60 > 255 ? 255 : a + 60));
+    }
+    draw_text_w(x + 34, y + (h - 24) / 2, label, sel ? RGB32(255, 255, 255) : COLOR_TEXT, 0);
+}
+
+/* 主界面：中文标题 + 4 个大按钮（单机 / 双人 / 空战 / 在线联机） */
+static void render_menu(void)
+{
+    int k;
+    float pul = 0.5f + 0.5f * sinf((float)GetTickCount() * 0.004f);
+
+    menu_backdrop();
 
     /* 装饰框 */
     rect_outline(140, 60, WIN_W - 280, WIN_H - 122, RGB32(80, 220, 200));
@@ -5749,26 +6847,16 @@ static void render_menu(void)
 
     /* 标题（中文走宽字符字体，不然 UTF-8 会乱码） */
     draw_text_w_c(WIN_W / 2, 100, L"嗯...我也不知道起什么名字好", RGB32(235, 244, 255), 1);
-    draw_text_c(WIN_W / 2, 162, "MiniEngine 4.5  -  BIG MAP + RICOCHET + AMMO TYPES + ALLY AI + SLOW BATTLE", COLOR_ACCENT, 0);
+    draw_text_c(WIN_W / 2, 162, "MiniEngine 4.6  -  ONLINE CO-OP (HOST/JOIN) + BIG MAP + RICOCHET + AMMO + ALLY AI", COLOR_ACCENT, 0);
 
-    /* 三个选项按钮：单机 / 双人 / 空战 */
-    for (k = 0; k < 3; k++) {
-        int by = (k == 0) ? MENU_Y1 : (k == 1 ? MENU_Y2 : MENU_Y3);
-        int sel = (g_menuSel == k);
-        unsigned edge = sel ? RGB32(110, 240, 215) : RGB32(70, 82, 100);
-        unsigned bgc  = sel ? RGB32(26, 62, 70) : RGB32(20, 26, 36);
+    /* 四个选项按钮：单机 / 双人 / 空战 / 在线联机 */
+    for (k = 0; k < MENU_ITEM_COUNT; k++) {
+        int by = MENU_Y1 + k * MENU_STEP;
         const wchar_t *label = (k == 0) ? L"单机模式    SINGLE PLAYER"
                               : (k == 1 ? L"双人模式    TWO PLAYERS"
-                                        : L"空战模式    AIR COMBAT (6 WWII planes)");
-
-        fill_rect(MENU_BX, by, MENU_BW, MENU_BH, bgc);
-        if (sel) fill_rect(MENU_BX, by, 10, MENU_BH, RGB32(110, 240, 215));
-        rect_outline(MENU_BX, by, MENU_BW, MENU_BH, edge);
-        if (sel) {
-            int a = (int)(40.0f + 60.0f * pul);
-            rect_outline(MENU_BX - 3, by - 3, MENU_BW + 6, MENU_BH + 6, RGB32(a, 200, a + 60 > 255 ? 255 : a + 60));
-        }
-        draw_text_w(MENU_BX + 34, by + 26, label, sel ? RGB32(255, 255, 255) : COLOR_TEXT, 0);
+                              : (k == 2 ? L"空战模式    AIR COMBAT (6 WWII planes)"
+                                        : L"在线联机    ONLINE CO-OP (2 PCs, HOST / JOIN)"));
+        menu_button(MENU_BX, by, MENU_BW, MENU_BH, g_menuSel == k, label, pul);
     }
 
     /* 当前选中项的说明 */
@@ -5777,22 +6865,205 @@ static void render_menu(void)
             ? L"单机模式：一个人开坦克 + 2 个 AI 队友；X 切弹种（AP/HEAT/HE），斜着打会跳弹，节奏更慢。"
             : (g_menuSel == 1
                 ? L"双人模式：两个人一起打 AI，P1 蓝色中型坦克，P2 橙色步战车（P1 按 X、P2 按 . 切弹种）。"
-                : L"空战模式：6 架 1940 年代战机狗斗，按 1-6 换飞机，地上还有敌方防空车打你。");
+                : (g_menuSel == 2
+                    ? L"空战模式：6 架 1940 年代战机狗斗，按 1-6 换飞机，地上还有敌方防空车打你。"
+                    : L"在线联机：两台电脑联机合作打 AI——一方创建房间当房主(P1)，另一方输入房主 IP 加入(P2)。"));
         draw_text_w_c(WIN_W / 2, 552, cur, RGB32(190, 204, 222), -1);
     }
 
-    draw_text_w_c(WIN_W / 2, 586, L"W / S 或 ↑ / ↓ 选择      ENTER 或 鼠标左键 开始      1 / 2 / 3 直选      ESC 退出", COLOR_DIM, -1);
-    draw_text_w_c(WIN_W / 2, 612, L"提示：游戏中按 M 可以随时回到这个主界面", RGB32(120, 150, 150), -1);
+    draw_text_w_c(WIN_W / 2, 584, L"W / S 或 ↑ / ↓ 选择      ENTER 或 鼠标左键 开始      1 / 2 / 3 / 4 直选      ESC 退出", COLOR_DIM, -1);
+    draw_text_w_c(WIN_W / 2, 610, L"提示：游戏中按 M 可以随时回到这个主界面", RGB32(120, 150, 150), -1);
+}
+
+/* ---------- 11.5.1 在线联机：子菜单（创建房间 / 加入房间 / 返回） ---------- */
+static void render_online_menu(void)
+{
+    int k;
+    float pul = 0.5f + 0.5f * sinf((float)GetTickCount() * 0.004f);
+
+    menu_backdrop();
+    rect_outline(140, 60, WIN_W - 280, WIN_H - 122, RGB32(80, 220, 200));
+    rect_outline(146, 66, WIN_W - 292, WIN_H - 134, RGB32(40, 92, 92));
+
+    draw_text_w_c(WIN_W / 2, 100, L"在线联机    ONLINE CO-OP", RGB32(235, 244, 255), 1);
+    draw_text_c(WIN_W / 2, 162, "UDP 47615  -  HOST (this PC = P1)  /  JOIN (friend's PC = P2, WASD + MOUSE)", COLOR_ACCENT, 0);
+
+    for (k = 0; k < 3; k++) {
+        int by = OM_Y1 + k * 82;
+        const wchar_t *label = (k == 0) ? L"创建房间    HOST  （我当房主 = 蓝色 P1）"
+                              : (k == 1 ? L"加入房间    JOIN  （输入房主 IP = 橙色 P2）"
+                                        : L"返回主菜单  BACK");
+        menu_button(OM_BX, by, OM_BW, OM_BH, g_onlineSel == k, label, pul);
+    }
+
+    {
+        const wchar_t *cur = (g_onlineSel == 0)
+            ? L"创建房间：这台电脑当房主（蓝色 P1），把界面显示的 IP 告诉队友，队友加入后一起打 AI。"
+            : (g_onlineSel == 1
+                ? L"加入房间：输入房主 IP 回车连接；你是橙色 P2（WASD 移动 + 鼠标瞄准开火，X 切弹种，1-8 换车）。"
+                : L"返回主菜单。");
+        draw_text_w_c(WIN_W / 2, 548, cur, RGB32(190, 204, 222), -1);
+    }
+    if (g_netHostErr[0]) draw_utf8_w_c(WIN_W / 2, 578, g_netHostErr, RGB32(255, 120, 110), -1);
+    draw_text_w_c(WIN_W / 2, 612, L"W / S 或 ↑ / ↓ 选择      ENTER 或 鼠标左键 确认      1 / 2 直选      ESC 返回", COLOR_DIM, -1);
+}
+
+static void choose_online_option(int sel)
+{
+    if (sel == 0) {
+        net_host_begin();                     /* 成功会自己跳到 g_menu = 3（大厅） */
+    } else if (sel == 1) {
+        net_join_enter();                     /* 会跳到 g_menu = 4（输入 IP） */
+    } else {
+        g_menu = 1;
+        g_menuSel = 3;
+    }
+}
+
+static void handle_online_menu_input(void)
+{
+    static int lastMX = -1, lastMY = -1;
+    int hover = -1, moved = 0;
+    int k;
+
+    if (key_pressed(VK_ESCAPE)) { g_menu = 1; g_menuSel = 3; return; }
+    if (g_onlineSel < 0 || g_onlineSel > 2) g_onlineSel = 0;
+    if (key_pressed('W') || key_pressed(VK_UP))   g_onlineSel = (g_onlineSel + 2) % 3;
+    if (key_pressed('S') || key_pressed(VK_DOWN)) g_onlineSel = (g_onlineSel + 1) % 3;
+
+    if (g_mouseX >= OM_BX && g_mouseX <= OM_BX + OM_BW) {
+        for (k = 0; k < 3; k++) {
+            int by = OM_Y1 + k * 82;
+            if (g_mouseY >= by && g_mouseY <= by + OM_BH) hover = k;
+        }
+    }
+    if (lastMX < 0) {
+        lastMX = g_mouseX; lastMY = g_mouseY;
+    } else if (g_mouseX != lastMX || g_mouseY != lastMY) {
+        moved = 1;
+        lastMX = g_mouseX; lastMY = g_mouseY;
+    }
+    if (moved && hover >= 0) g_onlineSel = hover;
+
+    {
+        int clickOk = mouse_pressed() && hover >= 0;
+        if (key_pressed(VK_RETURN) || key_pressed(VK_SPACE) || clickOk ||
+            key_pressed('1') || key_pressed('2')) {
+            int sel = g_onlineSel;
+            if (key_pressed('1')) sel = 0;
+            if (key_pressed('2')) sel = 1;
+            if (clickOk) sel = hover;
+            choose_online_option(sel);
+        }
+    }
+}
+
+/* ---------- 11.5.2 在线联机：建房大厅（等待队友加入） ---------- */
+static void render_host_wait(void)
+{
+    char ips[6][32];
+    int n, i;
+    float t = (float)GetTickCount() * 0.004f;
+    int dots = ((int)(t * 1.6f)) % 4;
+
+    menu_backdrop();
+    rect_outline(140, 60, WIN_W - 280, WIN_H - 122, RGB32(80, 220, 200));
+    rect_outline(146, 66, WIN_W - 292, WIN_H - 134, RGB32(40, 92, 92));
+
+    draw_text_w_c(WIN_W / 2, 96, L"房间已创建 · 等待队友加入", RGB32(235, 244, 255), 1);
+    draw_text_c(WIN_W / 2, 158, "ROOM OPEN  -  MiniEngine 4.6 Online Co-op  -  UDP port 47615", COLOR_ACCENT, 0);
+
+    draw_text_w(WIN_W / 2 - 400, 214, L"你的 IP 地址（把这个告诉队友）：", RGB32(190, 204, 222), -1);
+    n = net_local_ips(ips, 6);
+    if (n <= 0) {
+        draw_text(WIN_W / 2 - 380, 244, "127.0.0.1  (no LAN/WiFi detected, use 127.0.0.1 on this PC)", RGB32(255, 214, 120), 0);
+    } else {
+        for (i = 0; i < n && i < 3; i++) {
+            char line[128];
+            snprintf(line, sizeof(line), "%.31s : 47615", ips[i]);
+            draw_text(WIN_W / 2 - 360 + i * 230, 244, line, RGB32(255, 232, 130), 0);
+        }
+    }
+
+    draw_text_w(WIN_W / 2 - 400, 310, L"队友怎么加入：", RGB32(190, 204, 222), -1);
+    draw_text_w(WIN_W / 2 - 380, 340, L"1. 在另一台电脑打开游戏 → 在线联机 → 加入房间", COLOR_TEXT, -1);
+    draw_text_w(WIN_W / 2 - 380, 366, L"2. 输入上面任意一个 IP 按回车（同一 WiFi 下按 TAB 会自动填入）", COLOR_TEXT, -1);
+    draw_text_w(WIN_W / 2 - 380, 392, L"3. 你是蓝色 P1（房主）；队友加入后是橙色 P2 步战车，两人一起打 AI", COLOR_TEXT, -1);
+
+    /* 等待文字后面的省略号一帧一帧变长 */
+    {
+        const wchar_t *waiting = (dots == 0) ? L"等待玩家加入"
+                               : (dots == 1 ? L"等待玩家加入."
+                               : (dots == 2 ? L"等待玩家加入.."
+                                            : L"等待玩家加入..."));
+        draw_text_w_c(WIN_W / 2, 460, waiting, RGB32(110, 240, 215), 1);
+    }
+    draw_text_w_c(WIN_W / 2, 560, L"提示：如果队友连不上，请在弹出的 Windows 防火墙窗口里点“允许访问”", RGB32(160, 176, 196), -1);
+    draw_text_w_c(WIN_W / 2, 610, L"ESC 取消房间并返回", COLOR_DIM, -1);
+}
+
+/* ---------- 11.5.3 在线联机：加入房间（输入 IP） ---------- */
+static void render_join_screen(void)
+{
+    int bx = WIN_W / 2 - 230, by = 246;
+    int blink = ((int)(GetTickCount() / 450)) & 1;
+    float pul = 0.5f + 0.5f * sinf((float)GetTickCount() * 0.004f);
+
+    menu_backdrop();
+    rect_outline(140, 60, WIN_W - 280, WIN_H - 122, RGB32(80, 220, 200));
+    rect_outline(146, 66, WIN_W - 292, WIN_H - 134, RGB32(40, 92, 92));
+
+    draw_text_w_c(WIN_W / 2, 96, L"加入房间    JOIN A ROOM", RGB32(235, 244, 255), 1);
+    draw_text_c(WIN_W / 2, 158, "MiniEngine 4.6 Online Co-op  -  you will be P2 (orange IFV, WASD + MOUSE)", COLOR_ACCENT, 0);
+
+    draw_text_w(bx, by - 32, L"房主 IP 地址（直接用键盘输入，退格删除）：", RGB32(190, 204, 222), -1);
+
+    fill_rect(bx, by, 460, 56, RGB32(14, 20, 28));
+    rect_outline(bx, by, 460, 56, RGB32(110, 240, 215));
+    if ((pul > 0.4f)) rect_outline(bx - 3, by - 3, 466, 62, RGB32(50, 110, 110));
+    {
+        int tw = (int)strlen(g_netIpBuf) * 10;
+        draw_text(bx + 16, by + 14, g_netIpBuf, RGB32(255, 255, 255), 0);
+        if (blink && g_netJoinState != 1) fill_rect(bx + 18 + tw, by + 14, 3, 26, RGB32(110, 240, 215));
+    }
+    draw_text_w(bx, by + 66, L"例如 192.168.1.5（房主大厅里显示的 IP）", RGB32(130, 148, 168), -1);
+
+    if (g_netDiscOk) {
+        char line[96];
+        snprintf(line, sizeof(line), "LAN ROOM FOUND: %s : 47615%s   -   press TAB to use it",
+                 g_netDiscIp, g_netDiscInGame ? "  (in game)" : "");
+        draw_text_c(WIN_W / 2, 380, line, RGB32(255, 232, 130), 0);
+    } else {
+        draw_text_w_c(WIN_W / 2, 380, L"同一 WiFi 下会自动发现局域网房间（没发现就手动输入 IP）", RGB32(130, 148, 168), -1);
+    }
+
+    if (g_netJoinMsg[0]) {
+        unsigned mc = (g_netJoinState == 2) ? RGB32(255, 120, 110) : RGB32(110, 240, 215);
+        draw_utf8_w_c(WIN_W / 2, 430, g_netJoinMsg, mc, 0);
+    } else {
+        draw_text_w_c(WIN_W / 2, 430, L"输入房主 IP 后按 ENTER 连接", RGB32(190, 204, 222), 0);
+    }
+
+    draw_text_w_c(WIN_W / 2, 560, L"ENTER 连接      TAB 填入发现的房间      ESC 返回", COLOR_DIM, -1);
+    draw_text_w_c(WIN_W / 2, 590, L"你是橙色 P2：WASD 移动 + 鼠标瞄准开火，X 切弹种，1-8 换车，R 申请重开，M 退出联机", RGB32(150, 170, 190), -1);
+    draw_text_w_c(WIN_W / 2, 616, L"外网联机：房主要把 UDP 47615 端口映射到他的电脑", RGB32(150, 170, 190), -1);
 }
 
 /* =========================== 12. 帧驱动 ================================== */
 
 /* 主菜单里按下确认：根据选项开始游戏
- *   0 单机坦克 / 1 双人坦克 / 2 空战模式 */
+ *   0 单机坦克 / 1 双人坦克 / 2 空战模式 / 3 在线联机（进子菜单） */
 static void start_game_mode(int sel)
 {
-    if (sel < 0 || sel > 2) sel = 0;
+    if (sel < 0 || sel > MENU_ITEM_COUNT - 1) sel = 0;
     g_menuSel = sel;
+    if (sel == 3) {
+        /* 4.6 在线联机：先进在线子菜单选“创建房间 / 加入房间” */
+        g_menu = 2;
+        g_onlineSel = 0;
+        g_netHostErr[0] = '\0';
+        return;
+    }
     if (g_menuSel == 2) {
         g_gameMode = GM_AIR;
         g_numPlayers = 1;
@@ -5804,21 +7075,23 @@ static void start_game_mode(int sel)
 }
 
 /* 主菜单输入（每显示帧处理一次）：
- *   W / S 或 ↑ / ↓ 在 3 个选项里循环选，ENTER / 空格 / 鼠标左键 确认，1 / 2 / 3 直选 */
+ *   W / S 或 ↑ / ↓ 在 4 个选项里循环选，ENTER / 空格 / 鼠标左键 确认，1 / 2 / 3 / 4 直选 */
 static void handle_menu_input(void)
 {
     static int lastMX = -1, lastMY = -1;
     int hover = -1;
     int moved = 0;
+    int k;
 
-    if (g_menuSel < 0 || g_menuSel > 2) g_menuSel = 0;
-    if (key_pressed('W') || key_pressed(VK_UP))   g_menuSel = (g_menuSel + 2) % 3;
-    if (key_pressed('S') || key_pressed(VK_DOWN)) g_menuSel = (g_menuSel + 1) % 3;
+    if (g_menuSel < 0 || g_menuSel > MENU_ITEM_COUNT - 1) g_menuSel = 0;
+    if (key_pressed('W') || key_pressed(VK_UP))   g_menuSel = (g_menuSel + MENU_ITEM_COUNT - 1) % MENU_ITEM_COUNT;
+    if (key_pressed('S') || key_pressed(VK_DOWN)) g_menuSel = (g_menuSel + 1) % MENU_ITEM_COUNT;
 
     if (g_mouseX >= MENU_BX && g_mouseX <= MENU_BX + MENU_BW) {
-        if (g_mouseY >= MENU_Y1 && g_mouseY <= MENU_Y1 + MENU_BH) hover = 0;
-        if (g_mouseY >= MENU_Y2 && g_mouseY <= MENU_Y2 + MENU_BH) hover = 1;
-        if (g_mouseY >= MENU_Y3 && g_mouseY <= MENU_Y3 + MENU_BH) hover = 2;
+        for (k = 0; k < MENU_ITEM_COUNT; k++) {
+            int by = MENU_Y1 + k * MENU_STEP;
+            if (g_mouseY >= by && g_mouseY <= by + MENU_BH) hover = k;
+        }
     }
     /* 只有鼠标真的动了才用悬停改选项，免得鼠标停在按钮上时键盘选不动 */
     if (lastMX < 0) {
@@ -5832,11 +7105,12 @@ static void handle_menu_input(void)
     {
         int clickOk = mouse_pressed() && hover >= 0;
         if (key_pressed(VK_RETURN) || key_pressed(VK_SPACE) ||
-            clickOk || key_pressed('1') || key_pressed('2') || key_pressed('3')) {
+            clickOk || key_pressed('1') || key_pressed('2') || key_pressed('3') || key_pressed('4')) {
             int sel = g_menuSel;
             if (key_pressed('1')) sel = 0;
             if (key_pressed('2')) sel = 1;
             if (key_pressed('3')) sel = 2;
+            if (key_pressed('4')) sel = 3;
             if (clickOk) sel = hover;
             start_game_mode(sel);
         }
@@ -5847,6 +7121,22 @@ static void handle_menu_input(void)
 static void handle_hotkeys(void)
 {
     if (g_menu) return;
+    /* 4.6 在线联机（客户端 = 橙色 P2）：本地不模拟战场，只把“按键请求”记下来发给主机 */
+    if (g_netMode == NET_CLIENT) {
+        if (key_pressed(VK_F1)) g_debug = !g_debug;
+        if (key_pressed('X')) g_netCliAmmoSeq++;
+        if (key_pressed('1')) { g_netCliSpecVal = 0; g_netCliSpecSeq++; }
+        if (key_pressed('2')) { g_netCliSpecVal = 1; g_netCliSpecSeq++; }
+        if (key_pressed('3')) { g_netCliSpecVal = 2; g_netCliSpecSeq++; }
+        if (key_pressed('4')) { g_netCliSpecVal = 3; g_netCliSpecSeq++; }
+        if (key_pressed('5')) { g_netCliSpecVal = 4; g_netCliSpecSeq++; }
+        if (key_pressed('6')) { g_netCliSpecVal = 5; g_netCliSpecSeq++; }
+        if (key_pressed('7')) { g_netCliSpecVal = 6; g_netCliSpecSeq++; }
+        if (key_pressed('8')) { g_netCliSpecVal = 7; g_netCliSpecSeq++; }
+        if (key_pressed('R')) g_netCliRestartSeq++;
+        if (key_pressed('M')) net_client_leave();
+        return;
+    }
     if (key_pressed('R')) reset_game();
     if (key_pressed(VK_F1)) g_debug = !g_debug;
     if (key_pressed(VK_TAB)) {
@@ -5895,11 +7185,15 @@ static void handle_hotkeys(void)
         /* F：坦克对局中途起飞支援机 / 返航回到坦克 */
         if (key_pressed('F')) air_support_toggle();
     }
-    /* M：随时回主菜单（再选单机 / 双人 / 空战） */
+    /* M：随时回主菜单（再选单机 / 双人 / 空战 / 在线联机）；联机时先给对方发 BYE 关掉房间 */
     if (key_pressed('M')) {
-        g_menu = 1;
-        g_menuSel = 0;
-        g_state = 0;
+        if (g_netMode == NET_HOST) {
+            net_host_leave();
+        } else {
+            g_menu = 1;
+            g_menuSel = 0;
+            g_state = 0;
+        }
     }
 }
 
@@ -7725,6 +9019,258 @@ int main(void)
                 }
             }
 
+            /* ================= 12. 4.6 在线联机自检 ================= */
+            {
+                /* 12.1 主菜单 4 项 + 在线子菜单 */
+                g_netMode = NET_OFF; g_netTyping = 0; g_netPeerLost = 0; g_netLostMsg[0] = '\0';
+                g_allyEnabled = 0;
+                srand(2026);
+                g_planeSel = 3; g_gameMode = GM_TANK; g_numPlayers = 1; g_levelIdx = 0; g_menu = 0;
+                memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                g_mouseDown = 0; g_mousePrev = 0;
+                reset_game();
+                g_menu = 1; g_menuSel = 0;
+                memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                g_key[VK_UP] = 1; g_keyPrev[VK_UP] = 0;
+                handle_menu_input();
+                printf("12.1 主菜单 4 项：按↑ 从 0 → 选中=%d (应 = 3 在线联机)\n", g_menuSel);
+                if (g_menuSel != 3) ok = 0;
+                memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                g_key[VK_RETURN] = 1; g_keyPrev[VK_RETURN] = 0;
+                handle_menu_input();
+                printf("     在线联机 ENTER: menu=%d (应 = 2 在线子菜单)\n", g_menu);
+                if (g_menu != 2) ok = 0;
+                g_onlineSel = 0;
+                render_online_menu();
+                save_bmp("selftest_online.bmp");
+                printf("     在线子菜单截图: selftest_online.bmp\n");
+                /* 建房大厅界面截图（此时还没开 socket，只画界面） */
+                g_menu = 3;
+                render_host_wait();
+                save_bmp("selftest_online_host.bmp");
+                printf("     建房大厅截图: selftest_online_host.bmp\n");
+                g_menu = 2;
+                memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                g_key[VK_ESCAPE] = 1; g_keyPrev[VK_ESCAPE] = 0;
+                handle_online_menu_input();
+                printf("     在线子菜单按 ESC: menu=%d (应 = 1 主菜单)\n", g_menu);
+                if (g_menu != 1) ok = 0;
+
+                /* 12.2 主机快照：打包 → 故意把本地改成别的状态 → 还原，必须一模一样 */
+                {
+                    static unsigned char sbuf[NET_MAX_PACKET];
+                    int len, i, nAct0 = 0, nAct1 = 0, same = 1, p2pid;
+                    float sumX0 = 0.0f, sumY0 = 0.0f, sumX1 = 0.0f, sumY1 = 0.0f;
+                    int hp10, sc0;
+                    Entity *p2;
+                    g_gameMode = GM_TANK; g_numPlayers = 2; g_levelIdx = 0; g_menu = 0;
+                    g_netMode = NET_OFF;
+                    memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                    reset_game();
+                    for (i = 0; i < 60; i++) engine_frame(FIXED_DT);
+                    for (i = 0; i < MAX_ENTITIES; i++) {
+                        if (!g_ent[i].active) continue;
+                        nAct0++; sumX0 += g_ent[i].x; sumY0 += g_ent[i].y;
+                    }
+                    hp10 = g_pHp[1]; sc0 = g_score;
+                    len = net_build_state(sbuf, NET_MAX_PACKET);
+                    printf("12.2 快照打包: %d 字节 (上限 %d)  场上实体=%d\n", len, NET_MAX_PACKET, nAct0);
+                    if (len <= 0 || len > NET_MAX_PACKET) { printf("  [FAIL] 快照打包失败\n"); ok = 0; }
+                    /* 故意把本地搞成另一个状态：换到第 3 张地图、重开一局单人、实体坐标全挪走 */
+                    g_levelIdx = 2; g_numPlayers = 1; g_score = 9999;
+                    reset_game();
+                    for (i = 0; i < MAX_ENTITIES; i++) g_ent[i].x += 123.0f;
+                    g_netMode = NET_CLIENT;
+                    if (!net_apply_state(sbuf, len)) { printf("  [FAIL] 快照还原失败\n"); ok = 0; }
+                    g_netMode = NET_OFF;
+                    for (i = 0; i < MAX_ENTITIES; i++) {
+                        if (!g_ent[i].active) continue;
+                        nAct1++; sumX1 += g_ent[i].x; sumY1 += g_ent[i].y;
+                    }
+                    p2 = g_players[1];
+                    p2pid = (p2 && p2->active) ? p2->pid : -1;
+                    if (nAct0 != nAct1 || fabsf(sumX0 - sumX1) > 0.05f || fabsf(sumY0 - sumY1) > 0.05f) same = 0;
+                    if (g_pHp[1] != hp10 || g_score != sc0 || g_levelIdx != 0) same = 0;
+                    if (!p2 || !p2->active || p2->pid != 1 || p2->update != upd_player) same = 0;
+                    printf("      还原后: 地图=%d(应0) 实体=%d/%d 坐标和差=%.3f/%.3f 分数=%d(应%d) P2编号=%d P2回调=%s  %s\n",
+                           g_levelIdx, nAct1, nAct0, fabsf(sumX0 - sumX1), fabsf(sumY0 - sumY1), g_score, sc0, p2pid,
+                           (p2 && p2->update == upd_player) ? "upd_player" : "?",
+                           (same && g_levelIdx == 0) ? "[PASS]" : "[FAIL]");
+                    if (!same || g_levelIdx != 0) ok = 0;
+                }
+
+                /* 12.3 主机端应用客户端输入：P2 会走、会开火、会切弹种、会换车、能申请重开 */
+                {
+                    NetInputState in;
+                    Entity *p2;
+                    float x0, y0;
+                    int i, bullets = 0, movedOk = 0;
+                    g_gameMode = GM_TANK; g_numPlayers = 2; g_levelIdx = 0; g_menu = 0;
+                    g_netMode = NET_HOST; g_netPeerKnown = 1; g_netHasPeer = 1; g_netPeerLost = 0;
+                    g_netAckInSeq = 0; g_netSeenAmmo = g_netSeenSpec = g_netSeenRestart = 0;
+                    memset(&g_netIn, 0, sizeof(g_netIn));
+                    memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                    g_mouseDown = 0; g_mousePrev = 0;
+                    reset_game();
+                    p2 = g_players[1];
+                    if (p2) {
+                        g_pHp[1] = g_pMaxHp[1] = 99999; p2->hp = p2->maxHp = 99999;
+                        g_pHp[0] = g_pMaxHp[0] = 99999; if (g_player) g_player->hp = g_player->maxHp = 99999;
+                        x0 = p2->x; y0 = p2->y;
+                        memset(&in, 0, sizeof(in));
+                        in.ax = 1.0f; in.ay = 0.0f; in.fire = 1;
+                        in.aimX = p2->x + 300.0f; in.aimY = p2->y;
+                        net_host_apply_input(1, &in);
+                        for (i = 0; i < 45; i++) engine_frame(FIXED_DT);
+                        for (i = 0; i < MAX_ENTITIES; i++)
+                            if (g_ent[i].active && g_ent[i].type == T_BULLET && g_ent[i].team == 0) bullets++;
+                        movedOk = (lenf(p2->x - x0, p2->y - y0) > 5.0f);
+                        printf("12.3 客户端输入: P2 右移 %.1f px(应>5) P2 打出炮弹=%d(应>0，P1没按键)  %s\n",
+                               lenf(p2->x - x0, p2->y - y0), bullets, (movedOk && bullets > 0) ? "[PASS]" : "[FAIL]");
+                        if (!movedOk || bullets <= 0) ok = 0;
+
+                        memset(&in, 0, sizeof(in));
+                        in.aimX = p2->x + 300.0f; in.aimY = p2->y;
+                        in.ammoSeq = 1;
+                        net_host_apply_input(2, &in);
+                        printf("      客户端按 X 切弹种: g_pAmmo[1]=%d (应=1 HEAT)  %s\n", g_pAmmo[1],
+                               g_pAmmo[1] == AMMO_HEAT ? "[PASS]" : "[FAIL]");
+                        if (g_pAmmo[1] != AMMO_HEAT) ok = 0;
+
+                        in.specSeq = 1; in.specVal = 2;         /* 按 3 → HEAVY */
+                        net_host_apply_input(3, &in);
+                        printf("      客户端按 3 换车: P2 车型=%s (应 HEAVY)  %s\n",
+                               g_players[1] ? g_specs[g_players[1]->spec].name : "?",
+                               (g_players[1] && g_players[1]->spec == 2) ? "[PASS]" : "[FAIL]");
+                        if (!g_players[1] || g_players[1]->spec != 2) ok = 0;
+
+                        g_score = 777;
+                        in.restartSeq = 1;
+                        net_host_apply_input(4, &in);
+                        printf("      客户端按 R 申请重开: 分数=%d (应=0) 场上玩家=%d(应2)  %s\n",
+                               g_score, (g_players[0] && g_players[1] && g_players[0]->active && g_players[1]->active) ? 2 : 0,
+                               (g_score == 0 && g_players[0] && g_players[1] && g_players[1]->active) ? "[PASS]" : "[FAIL]");
+                        if (g_score != 0 || !g_players[1] || !g_players[1]->active) ok = 0;
+                    } else { printf("  [FAIL] 主机端没有 P2\n"); ok = 0; }
+                    g_netMode = NET_OFF; g_netPeerKnown = 0; g_netHasPeer = 0;
+                }
+
+                /* 12.4 真实 UDP 回环：两个 socket 互发 JOIN / STATE 包，验证 Winsock 链接 + 协议格式 */
+                {
+                    SOCKET sh = INVALID_SOCKET, sc = INVALID_SOCKET;
+                    struct sockaddr_in a, c;
+                    int alen, clen, r = 0, slen = 0;
+                    unsigned char sbuf[NET_MAX_PACKET];
+                    if (net_wsa_start()) {
+                        sh = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+                        sc = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+                        memset(&a, 0, sizeof(a));
+                        a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons((unsigned short)(NET_PORT + 1));
+                        memset(&c, 0, sizeof(c));
+                        c.sin_family = AF_INET; c.sin_addr.s_addr = htonl(INADDR_LOOPBACK); c.sin_port = 0;
+                        if (sh != INVALID_SOCKET && sc != INVALID_SOCKET &&
+                            bind(sh, (struct sockaddr *)&a, sizeof(a)) == 0 &&
+                            bind(sc, (struct sockaddr *)&c, sizeof(c)) == 0) {
+                            NetJoinPkt j;
+                            DWORD tv = 900;
+                            int okJoin = 0, okState = 0;
+                            setsockopt(sh, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+                            setsockopt(sc, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+                            memset(&j, 0, sizeof(j));
+                            j.h.magic = NET_MAGIC; j.h.type = PKT_JOIN; j.h.seq = 7; j.ver = NET_VER;
+                            strncpy(j.name, "P2", sizeof(j.name) - 1);
+                            sendto(sc, (const char *)&j, sizeof(j), 0, (struct sockaddr *)&a, sizeof(a));
+                            memset(sbuf, 0, sizeof(NetJoinPkt));
+                            alen = (int)sizeof(a);
+                            r = recvfrom(sh, (char *)sbuf, (int)sizeof(sbuf), 0, (struct sockaddr *)&a, &alen);
+                            if (r >= (int)sizeof(NetJoinPkt)) {
+                                NetJoinPkt rj;
+                                memcpy(&rj, sbuf, sizeof(rj));
+                                okJoin = (rj.h.magic == NET_MAGIC && rj.h.type == PKT_JOIN && rj.h.seq == 7 && rj.ver == NET_VER);
+                            }
+                            /* 上面 recvfrom 把 a 改成了客户端的地址，正好当“回包目标” */
+                            g_gameMode = GM_TANK; g_numPlayers = 2; g_levelIdx = 0; g_menu = 0;
+                            g_netMode = NET_OFF;
+                            reset_game();
+                            slen = net_build_state(sbuf, NET_MAX_PACKET);
+                            r = (int)sendto(sh, (const char *)sbuf, slen, 0, (struct sockaddr *)&a, sizeof(a));
+                            memset(sbuf, 0, sizeof(sbuf));
+                            clen = (int)sizeof(c);
+                            r = (int)recvfrom(sc, (char *)sbuf, (int)sizeof(sbuf), 0, (struct sockaddr *)&c, &clen);
+                            if (r > 0) {
+                                g_netMode = NET_CLIENT;
+                                okState = net_apply_state(sbuf, r);
+                                g_netMode = NET_OFF;
+                            }
+                            printf("12.4 UDP 回环: JOIN 往返=%s  STATE %d 字节 收=%d 字节 还原=%s  %s\n",
+                                   okJoin ? "OK" : "FAIL", slen, r, okState ? "OK" : "FAIL",
+                                   (okJoin && okState) ? "[PASS]" : "[FAIL]");
+                            if (!okJoin || !okState) ok = 0;
+                        } else {
+                            printf("12.4 [FAIL] 本机 UDP 测试端口打不开\n");
+                            ok = 0;
+                        }
+                        if (sh != INVALID_SOCKET) closesocket(sh);
+                        if (sc != INVALID_SOCKET) closesocket(sc);
+                    } else {
+                        printf("12.4 [FAIL] WSAStartup 失败\n");
+                        ok = 0;
+                    }
+                }
+
+                /* 12.5 截图：联机对局画面（客户端 P2 视角：ONLINE P2 + PING xxms） */
+                {
+                    static unsigned char sbuf[NET_MAX_PACKET];
+                    int i, len;
+                    Entity *p2;
+                    g_gameMode = GM_TANK; g_numPlayers = 2; g_levelIdx = 0; g_menu = 0;
+                    g_allyEnabled = 1; g_netMode = NET_HOST; g_netPeerKnown = 1; g_netHasPeer = 1; g_netPeerLost = 0;
+                    g_netAckInSeq = 0; g_netSeenAmmo = g_netSeenSpec = g_netSeenRestart = 0;
+                    memset(&g_netIn, 0, sizeof(g_netIn));
+                    memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                    g_mouseDown = 0; g_mousePrev = 0;
+                    srand(2026);
+                    reset_game();
+                    p2 = g_players[1];
+                    if (p2) {
+                        g_pHp[1] = g_pMaxHp[1] = 99999; p2->hp = p2->maxHp = 99999;
+                        g_pHp[0] = g_pMaxHp[0] = 99999; if (g_player) g_player->hp = g_player->maxHp = 99999;
+                        g_netIn.ax = 1.0f; g_netIn.fire = 1;
+                        g_netIn.aimX = p2->x + 260.0f; g_netIn.aimY = p2->y - 40.0f;
+                        for (i = 0; i < 50; i++) { g_netIn.aimX = p2->x + 260.0f; g_netIn.aimY = p2->y - 40.0f; engine_frame(FIXED_DT); }
+                    }
+                    len = net_build_state(sbuf, NET_MAX_PACKET);
+                    g_netMode = NET_CLIENT;
+                    g_netPing = 18.0f;
+                    if (len > 0) net_apply_state(sbuf, len);
+                    g_mouseX = WIN_W / 2 + 90; g_mouseY = WIN_H / 2 - 70;
+                    g_flash = 0.0f; g_shake = 0.0f; g_shakeX = g_shakeY = 0.0f;
+                    render();
+                    save_bmp("selftest_online_game.bmp");
+                    printf("12.5 联机对局截图: selftest_online_game.bmp (客户端 P2 视角 + ONLINE P2 + PING)\n");
+                    g_netMode = NET_OFF; g_netPeerLost = 0;
+                }
+
+                /* 12.6 其余在线函数冒烟：没开 socket 时调用也必须安全返回，加入界面能正常画 */
+                g_netSock = INVALID_SOCKET;
+                g_netMode = NET_OFF; g_netPeerLost = 0; g_netJoinState = 0;
+                g_menu = 1;
+                net_host_poll_input();
+                net_host_tick(FIXED_DT * 2.0f);
+                net_join_update(0.016f);
+                net_client_poll(0.016f);
+                net_client_send_input();
+                render_join_screen();
+                net_back_to_online_menu();
+                net_host_wait_update(0.016f);
+                net_parse_cmdline("");
+                net_shutdown();
+                printf("12.6 在线函数冒烟（无 socket 调用各函数 + 画加入界面）: menu=%d (应=2)  %s\n",
+                       g_menu, g_menu == 2 ? "[PASS]" : "[FAIL]");
+                if (g_menu != 2) ok = 0;
+                g_netMode = NET_OFF; g_netTyping = 0; g_menu = 1;
+            }
+
             g_allyEnabled = 0;
             g_planeSel = 3; g_gameMode = GM_TANK; g_numPlayers = 1; g_levelIdx = 0; g_menu = 0;
             srand(2026);
@@ -7749,7 +9295,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow)
     double prev, acc = 0.0;
     LARGE_INTEGER freq;
 
-    (void)hPrev; (void)lpCmd;
+    (void)hPrev;
 
     SetProcessDPIAware();
     timeBeginPeriod(1);
@@ -7789,12 +9335,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow)
     g_levelIdx = 0;
     g_numPlayers = 1;
     reset_game();
-    g_menu = 1;                  /* 启动先进主菜单：单机 / 双人 */
+    g_menu = 1;                  /* 启动先进主菜单：单机 / 双人 / 空战 / 在线联机 */
     g_menuSel = 0;
+    net_parse_cmdline(lpCmd);    /* 可选：--host / --join IP / --netlog 直接联机 */
 
     prev = now_sec();
 
     while (g_running) {
+        double nowT;
+        float frameDt;
         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) { g_running = 0; break; }
             TranslateMessage(&msg);
@@ -7803,28 +9352,60 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow)
         if (!g_running) break;
 
         input_poll();
-        if (key_pressed(VK_ESCAPE)) break;
+        nowT = now_sec();
+        frameDt = (float)(nowT - prev);
+        if (frameDt < 0.0f) frameDt = 0.0f;
+        if (frameDt > 0.25f) frameDt = 0.25f;
+
+        /* ESC：主菜单 / 游戏里退出；在线子菜单 / 大厅 / 加入界面里 ESC 是返回上一级（各自处理） */
+        if (key_pressed(VK_ESCAPE) && g_menu <= 1) break;
 
         if (g_menu) {
-            /* 主菜单：实时响应，不跑游戏逻辑 */
-            handle_menu_input();
-            render_menu();
+            /* 菜单类界面：实时响应，不跑游戏逻辑 */
+            if (g_menu == 2) {
+                handle_online_menu_input();
+                render_online_menu();
+            } else if (g_menu == 3) {
+                if (key_pressed(VK_ESCAPE)) net_back_to_online_menu();
+                else {
+                    net_host_wait_update(frameDt);
+                    if (g_menu == 3) render_host_wait();
+                }
+            } else if (g_menu == 4) {
+                if (key_pressed(VK_ESCAPE)) net_back_to_online_menu();
+                else {
+                    net_join_update(frameDt);
+                    if (g_menu == 4) render_join_screen();
+                }
+            } else {
+                handle_menu_input();
+                render_menu();
+            }
             acc = 0.0;
             prev = now_sec();
         } else {
             handle_hotkeys();
 
-            {
-                double t = now_sec();
-                float  dt = (float)(t - prev);
+            if (g_netMode == NET_CLIENT) {
+                /* 在线联机（客户端 = P2）：收主机快照画出来，同时把本地键鼠发给主机；自己不跑模拟 */
+                net_client_poll(frameDt);
+                net_client_send_input();
+                g_fps = lerpf(g_fps, (frameDt > 0.0f) ? (1.0f / frameDt) : 60.0f, 0.15f);
+                render();
+                acc = 0.0;
+                prev = nowT;
+            } else {
+                double t = nowT;
+                float  dt = frameDt;
                 int    steps = 0;
                 prev = t;
-                if (dt > 0.25f) dt = 0.25f;
                 g_fps = lerpf(g_fps, (dt > 0.0f) ? (1.0f / dt) : 60.0f, 0.15f);
 
                 acc += dt;
                 while (acc >= FIXED_DT && steps < MAX_STEPS_PER_FRAME) {
+                    if (g_netMode == NET_HOST) net_host_poll_input();
                     engine_frame(FIXED_DT);
+                    if (g_netMode == NET_HOST) net_host_tick(FIXED_DT);
                     acc -= FIXED_DT;
                     steps++;
                 }
@@ -7844,6 +9425,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow)
         }
     }
 
+    net_shutdown();
     render_shutdown();
     if (g_hwnd) DestroyWindow(g_hwnd);
     timeEndPeriod(1);
