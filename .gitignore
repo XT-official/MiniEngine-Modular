@@ -12,3 +12,6 @@ progress.sav
 # 本机专属全解锁开关（放了这个文件才解锁，仓库里永远不放，线上版本不受影响）
 unlock_all.txt
 docs/screenshot-garage-unlock.png
+
+# 本地好友名录（只存在本机，每人自己一份，不提交）
+friends.txt

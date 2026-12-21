@@ -52,7 +52,7 @@
 #define FIXED_DT         (1.0f / 60.0f)
 #define MAX_STEPS_PER_FRAME 5
 #define MAX_PLAYERS      2          /* 双人模式：最多 2 个玩家 */
-#define VEHICLE_COUNT    11         /* 轻、中、重、狙、步战车、BMPT、CM25、防空车 + T-34/85、虎式、59 式 */
+#define VEHICLE_COUNT    16         /* 轻、中、重、狙、步战车、BMPT、CM25、防空车 + T-34/85、虎式、59 式 + 突击炮/主战/坦歼/ATGM导弹车/BT-7 */
 #define PLANE_COUNT      6          /* 6 架二战 40 年代可操控飞机 */
 #define LEVEL_SCALE      3.10f      /* 4.7 地图再放大：2600x1800 → 8060x5580（4.5 是 2.45 倍） */
 #define MAX_AIR_ENEMIES  3          /* 空战模式场上最多敌机 */
@@ -79,15 +79,15 @@
  * （单机 / 双人 / 空战 / 在线联机 / 车库买坦克） */
 #define MENU_BX          (WIN_W / 2 - 280)
 #define MENU_BW          560
-/* 4.8：主菜单加到 6 项，同时把按钮高度和行距放宽（原来的太挤） */
-#define MENU_BH          52
-#define MENU_Y1          164
+/* 4.9：主菜单 7 项，按钮高度和行距按 7 项重新排过 */
+#define MENU_BH          50
+#define MENU_Y1          140
 #define MENU_Y2          (MENU_Y1 + MENU_STEP)
 #define MENU_Y3          (MENU_Y1 + MENU_STEP * 2)
 #define MENU_Y4          (MENU_Y1 + MENU_STEP * 3)
 #define MENU_Y5          (MENU_Y1 + MENU_STEP * 4)
-#define MENU_STEP        62
-#define MENU_ITEM_COUNT  6
+#define MENU_STEP        60
+#define MENU_ITEM_COUNT  7
 
 /* 在线联机子菜单（创建房间 / 加入房间 / 返回）按钮位置 */
 #define OM_BX            (WIN_W / 2 - 280)
@@ -176,7 +176,7 @@ static HFONT     g_fontCNSmall;
 
 /* ---- 4.6 在线联机：加入界面输入 IP 用的小全局（WndProc 里也要用，所以先放这里） ---- */
 static int       g_netTyping;      /* 1 = 正在“加入房间”界面输入 IP（WM_CHAR 会把数字和点写进缓冲） */
-static char      g_netIpBuf[32];
+static char      g_netIpBuf[40];
 static int       g_netIpLen;
 static int       g_netJoinEnter;   /* 1 = 在输入框里按了回车 */
 
@@ -194,7 +194,7 @@ static void      fullscreen_set(int on); /* 定义在第 14 节（WinMain 附近
  * 乘以 g_rsScale，于是后缓冲实际是 1120*s x 700*s 块真高分辨率画布。
  * 全屏时 s 取 2 或 3，就是真·高分辨率，不再是从 1120x700 拉伸出来的糊图。
  * （4.7 那版全屏是 StretchBlt 放大，文字和履带边缘都发虚，这版把它换掉。） */
-static int       g_rsScale = 1;        /* 渲染倍率：1 / 2 / 3，F10 切换 */
+static int       g_rsScale = 1;        /* 渲染倍率：1 / 2 / 3 / 4，F10 切换 */
 static int       g_fbW = WIN_W;        /* 后缓冲实际宽（像素） */
 static int       g_fbH = WIN_H;        /* 后缓冲实际高（像素） */
 static float     g_scaleNotice;        /* 切换倍率后顶部提示剩余秒数 */
@@ -306,7 +306,7 @@ static int render_alloc(int scale)
     HBITMAP old;
 
     if (scale < 1) scale = 1;
-    if (scale > 3) scale = 3;
+    if (scale > 4) scale = 4;
     screen = g_hwnd ? GetDC(g_hwnd) : GetDC(NULL);
     if (!screen) return 0;
     if (!g_memDC) {
@@ -393,21 +393,22 @@ static UNUSED_FN void present(void)
 
 /* 4.8：按客户区宽度挑最小的整数倍率，让后缓冲宽度 >= 客户区宽度。
  * 这样 present 时最多只是「缩小」，不会再把 1120x700 拉伸放大糊成一团。
- * 窗口模式客户区正好 1120 -> 倍率 1；1920 屏全屏 -> 2（2240 宽）；2560 屏 -> 3（3360 宽）。 */
-static int render_pick_scale(int cw)
+ * 窗口模式客户区正好 1120 -> 倍率 1；1920 屏全屏 -> 2（2240 宽）；2560 屏 -> 3（3360 宽）；4K 屏 -> 4（4480 宽）。 */
+static int render_pick_scale(int cw, int ch)
 {
     int s;
     if (cw <= 0) return 1;
-    for (s = 1; s <= 3; s++) if (WIN_W * s >= cw) break;
-    if (s > 3) s = 3;
+    for (s = 1; s <= 4; s++)
+        if (WIN_W * s >= cw && WIN_H * s >= ch) break;
+    if (s > 4) s = 4;
     return s;
 }
 
-static int g_scaleUser;   /* 0 = 自动按屏幕选，1/2/3 = 玩家用 F10 强制指定 */
+static int g_scaleUser;   /* 0 = 自动按屏幕选，1/2/3/4 = 玩家用 F10 强制指定 */
 static float g_scaleSlow;  /* 4.8：连续掉帧计时（自动模式下用来降档保护帧率） */
 static float g_scaleLock;  /* 4.8：降档后的冷却，避免来回抖 */
 
-/* 4.8：自动模式下帧率保护——2x/3x 的像素量是 1x 的 4/9 倍，老机器扛不住时
+/* 4.8：自动模式下帧率保护——2x/3x/4x 的像素量是 1x 的 4/9/16 倍，老机器扛不住时
  *      连续掉帧就自己降一档，并在屏幕上说明可以按 F10 手动锁回去 */
 static void hud_notice(const char *txt, unsigned col, float t);
 
@@ -437,13 +438,14 @@ static void render_fps_guard(float dt, float fps)
 static int render_apply(void)
 {
     RECT rc;
-    int cw = WIN_W, want;
+    int cw = WIN_W, ch = WIN_H, want;
 
     if (g_hwnd) {
         GetClientRect(g_hwnd, &rc);
         cw = rc.right - rc.left;
+        ch = rc.bottom - rc.top;
     }
-    want = g_scaleUser ? g_scaleUser : render_pick_scale(cw);
+    want = g_scaleUser ? g_scaleUser : render_pick_scale(cw, ch);
     if (want == g_rsScale) return want;
     if (!render_alloc(want)) render_alloc(1);
     return g_rsScale;
@@ -885,9 +887,15 @@ enum {
 #define MOD_REPAIR_TIME  7.0f      /* 非弹药架模块被打坏后，野地抢修时间（秒） */
 #define MOD_DMG_FACTOR   1.6f      /* 一发炮弹打模块的耐久 = 对车体伤害 × 1.6 */
 #define MAX_ENEMIES      2         /* 场上同时最多 2 辆敌方坦克，打死一辆才补一辆 */
-#define MAX_ALLIES       2         /* 4.5：AI 队友数量（永远跟着玩家打敌人） */
+#define MAX_ALLIES       5         /* 4.9：AI 队友上限（匹配 5v5 时每队 5 辆） */
 #define ALLY_RESPAWN_TIME 12.0f    /* AI 队友阵亡后多少秒重新归队 */
 #define ENEMY_RESPAWN_DELAY 3.6f   /* 4.5 慢节奏：打死一辆敌车后要等这么久才补刷下一辆 */
+
+/* ---- 4.9 匹配模式 ---- */
+#define MATCH_QUEUE_SEC   180.0f   /* 排队超过 180 秒没匹配上 -> 自动进单机 */
+#define MATCH_FAKE_SEC    3.0f     /* 本地模拟：3 秒后用 AI 填满对局（无真人匹配服务器） */
+enum { MATCH_RULE_ANNIHIL = 0, MATCH_RULE_RESPAWN = 1 };
+#define MENU_MATCH        7         /* 匹配模式界面：战前选择 + 排队 */
 
 struct Entity {
     int       active;
@@ -2049,6 +2057,22 @@ static const TankSpec g_specs[VEHICLE_COUNT] = {
     /* 10 59 式：中庸可靠的中型车，装填比虎式快很多 */
     { "TYPE59",  300.0f, 28.0f,  92.0f, 300.0f, 480.0f, 3.90f, 660.0f,  52.0f, 150,
       RGB32(74, 96, 62), RGB32(30, 44, 28) },
+    /* ---- 4.9 新增 5 辆 ---- */
+    /* 11 三号突击炮 STUG：低矮无炮塔，穿甲炮中距离稳打 */
+    { "STUG",    240.0f, 22.0f,  46.0f, 180.0f, 420.0f, 2.60f, 640.0f,  42.0f, 140,
+      RGB32(88, 104, 66), RGB32(38, 48, 28) },
+    /* 12 豹式主战 LEOPARD：现代主战，机动火力均衡 */
+    { "LEOPARD", 330.0f, 24.0f,  58.0f, 200.0f, 460.0f, 2.40f, 700.0f,  55.0f, 180,
+      RGB32(150, 132, 92), RGB32(70, 58, 34) },
+    /* 13 坦克歼击车 JAGDPZ：长炮管超远狙杀，皮薄 */
+    { "JAGDPZ",  210.0f, 21.0f,  44.0f, 220.0f, 560.0f, 3.40f, 820.0f,  70.0f, 170,
+      RGB32(96, 102, 92), RGB32(40, 44, 38) },
+    /* 14 ATGM 反坦克导弹车：方盒车体 + 双联导弹，慢制导大威力 */
+    { "ATGM",    160.0f, 25.0f, 105.0f, 540.0f, 800.0f, 5.40f, 220.0f, 110.0f, 210,
+      RGB32(118, 130, 96), RGB32(52, 60, 40) },
+    /* 15 BT-7 快速侦察：皮薄跑得快，小炮连射 */
+    { "BT-7",    120.0f, 19.0f,  66.0f, 160.0f, 320.0f, 1.70f, 500.0f,  15.0f,  90,
+      RGB32(128, 120, 76), RGB32(58, 52, 28) },
 };
 
 /* 坦克外形尺寸（从 11.3 挪上来，模块命中判定也要用它） */
@@ -2074,6 +2098,11 @@ static const TankShape g_shape[VEHICLE_COUNT] = {
     { 22.0f, 31.0f, 12.0f, 41.0f, 6.4f, 11.2f },  /* 8  T-34/85 */
     { 28.0f, 37.0f, 16.0f, 52.0f, 9.0f, 13.0f },  /* 9  虎式 */
     { 25.0f, 33.0f, 14.0f, 44.0f, 8.0f, 12.0f },  /* 10 59 式 */
+    { 20.0f, 29.0f, 10.0f, 38.0f, 5.6f, 10.0f },  /* 11 STUG */
+    { 24.0f, 32.0f, 13.0f, 42.0f, 7.6f, 11.5f },  /* 12 LEOPARD */
+    { 20.0f, 31.0f, 10.0f, 56.0f, 5.0f,  9.6f },  /* 13 JAGDPZ */
+    { 21.0f, 29.0f, 11.0f, 40.0f, 9.5f, 10.5f },  /* 14 ATGM 导弹车 */
+    { 17.0f, 24.0f,  9.0f, 28.0f, 4.6f,  8.6f },  /* 15 BT-7 */
 };
 
 /* 玩家可切换的 5 种载具：血/速度/单发伤害/装填/弹速 各不相同 */
@@ -2110,6 +2139,17 @@ static const PlayerSpec g_playerSpecs[VEHICLE_COUNT] = {
     { 560.0f,  76.0f, 118.0f, 2.20f,  820.0f },
     /* 10 59 式：100 毫米线膛炮，一炮 78，装填 1.6 秒，比虎式灵活 */
     { 420.0f, 118.0f,  78.0f, 1.60f,  760.0f },
+    /* ---- 4.9 新增 5 辆（玩家侧数值） ---- */
+    /* 11 STUG：突击炮，一炮 72 */
+    { 380.0f, 120.0f,  72.0f, 1.90f,  780.0f },
+    /* 12 LEOPARD：现代主战，一炮 88 */
+    { 480.0f, 140.0f,  88.0f, 1.60f,  860.0f },
+    /* 13 JAGDPZ：坦歼，一炮 140 超远狙 */
+    { 300.0f, 100.0f, 140.0f, 2.90f, 1100.0f },
+    /* 14 ATGM：制导导弹，慢（220）可拐弯，威力 280，装填 4.5 秒 */
+    { 220.0f, 110.0f, 280.0f, 4.50f,  220.0f },
+    /* 15 BT-7：侦察轻坦，皮薄跑得快，一炮 22 */
+    { 160.0f, 190.0f,  22.0f, 0.75f,  680.0f },
 };
 
 /* ==================== 4.7 经济系统：击毁赚钱 + 车库买坦克 ===================
@@ -2134,6 +2174,11 @@ static const VehEcon g_econ[VEHICLE_COUNT] = {
     { "T-34/85 经典",  2600,  150 },   /* 8  T-34/85（4.8 新增） */
     { "虎式 Tiger I",  7800,  360 },   /* 9  虎式（4.8 新增） */
     { "59 式中型坦克", 3600,  210 },   /* 10 59 式（4.8 新增） */
+    { "三号突击炮",    2200,  140 },   /* 11 STUG  */
+    { "豹式主战坦克",  5200,  220 },   /* 12 LEOPARD */
+    { "坦克歼击车",    4600,  200 },   /* 13 JAGDPZ */
+    { "反坦克导弹车",  6200,  290 },   /* 14 ATGM  */
+    { "BT-7 侦察坦克",  800,   60 },   /* 15 BT-7  */
 };
 
 /* 敌机击落赏金（打巡逻机 / 空战敌机 / 拦截机都给钱） */
@@ -2241,8 +2286,8 @@ static void match_end(void);      /* 定义在第 9 节（要用 g_state） */
 #define GAR_BX           120
 #define GAR_BW           880
 /* 4.8：11 种载具改成每页 6 行 + 翻页，行距放宽（4.7 的 42 太挤） */
-#define GAR_ROW0         214
-#define GAR_STEP         60
+#define GAR_ROW0         208
+#define GAR_STEP         62
 #define GAR_PAGE_ROWS    6
 
 /* 车库一共几页（11 辆 / 每页 6 辆 = 2 页） */
@@ -2352,6 +2397,97 @@ static void progress_load(void)
     unlock_all_apply();     /* 本机放了 unlock_all.txt -> 存档里的解锁位不作数 */
 }
 
+/* ---------- 本地好友名录（friends.txt：每行 名字|IP，只存本机，不是线上好友关系） ---------- */
+#define FRIEND_MAX 16
+#define FRIEND_NAME 32
+#define FRIEND_IP 40
+static char g_frName[FRIEND_MAX][FRIEND_NAME];
+static char g_frIp[FRIEND_MAX][FRIEND_IP];
+static int  g_frCount = 0;
+static int  g_frSel = 0;
+static int  g_frLoaded = 0;
+
+static void friends_name(char *out, int cap)
+{
+    char dir[MAX_PATH];
+    int n = GetModuleFileNameA(NULL, dir, (DWORD)sizeof(dir));
+    int i;
+    static const char fn[] = "friends.txt";
+    if (n <= 0 || n >= (int)sizeof(dir)) { n = 0; dir[0] = '\0'; }
+    else {
+        dir[n] = '\0';
+        for (i = n - 1; i >= 0; i--)
+            if (dir[i] == '\\' || dir[i] == '/') { dir[i + 1] = '\0'; break; }
+    }
+    {
+        int d = (int)strlen(dir);
+        if (d + (int)sizeof(fn) >= cap) d = cap - (int)sizeof(fn);
+        if (d < 0) d = 0;
+        memcpy(out, dir, (size_t)d);
+        memcpy(out + d, fn, sizeof(fn));
+    }
+}
+
+static void friends_load(void)
+{
+    char path[MAX_PATH], line[96];
+    FILE *f;
+    if (g_frLoaded) return;
+    g_frLoaded = 1;
+    g_frCount = 0; g_frSel = 0;
+    friends_name(path, (int)sizeof(path));
+    f = fopen(path, "rb");
+    if (!f) return;
+    while (g_frCount < FRIEND_MAX && fgets(line, (int)sizeof(line), f)) {
+        char *bar = strchr(line, '|');
+        char *cr;
+        if (!bar) continue;
+        *bar = '\0';
+        cr = strchr(bar + 1, '\r'); if (!cr) cr = strchr(bar + 1, '\n');
+        if (cr) *cr = '\0';
+        {
+            char nm[FRIEND_NAME], ip[FRIEND_IP];
+            memcpy(nm, line, FRIEND_NAME - 1); nm[FRIEND_NAME - 1] = '\0';
+            memcpy(ip, bar + 1, FRIEND_IP - 1); ip[FRIEND_IP - 1] = '\0';
+            snprintf(g_frName[g_frCount], FRIEND_NAME, "%s", nm);
+            snprintf(g_frIp[g_frCount], FRIEND_IP, "%s", ip);
+        }
+        g_frCount++;
+    }
+    fclose(f);
+}
+
+static void friends_save(void)
+{
+    char path[MAX_PATH];
+    FILE *f;
+    int i;
+    friends_name(path, (int)sizeof(path));
+    f = fopen(path, "wb");
+    if (!f) return;
+    for (i = 0; i < g_frCount; i++)
+        fprintf(f, "%s|%s\n", g_frName[i], g_frIp[i]);
+    fclose(f);
+}
+
+/* 把当前输入的 IP 存为好友：1=新存，0=重复/满了/IP 无效 */
+static int friends_add(const char *ip)
+{
+    char name[FRIEND_NAME];
+    int i;
+    if (!ip || !ip[0]) return 0;
+    for (i = 0; i < g_frCount; i++)
+        if (strcmp(g_frIp[i], ip) == 0) return 0;
+    if (g_frCount >= FRIEND_MAX) return 0;
+    snprintf(name, FRIEND_NAME, "好友 %d", g_frCount + 1);
+    snprintf(g_frName[g_frCount], FRIEND_NAME, "%s", name);
+    snprintf(g_frIp[g_frCount], FRIEND_IP, "%s", ip);
+    g_frSel = g_frCount;
+    g_frCount++;
+    friends_save();
+    return 1;
+}
+
 /* 车库里买载具：1 = 买到了，0 = 没买（附原因写进 g_garMsg） */
 static int garage_buy(int i)
 {
@@ -2404,6 +2540,7 @@ static const AmmoSpec g_ammo[AMMO_COUNT] = {
 #define IFV_SPEC        4       /* 双人模式 P2 默认：步战车 */
 #define BMPT_SPEC       5
 #define CM25_SPEC       6
+#define ATGM_SPEC       14      /* 4.9 替换 IS-3：第二辆反坦克导弹车 */
 #define SPAA_SPEC       7
 #define T34_SPEC        8       /* 4.8 新增：三种经典坦克 */
 #define TIGER_SPEC      9
@@ -2413,6 +2550,12 @@ static const AmmoSpec g_ammo[AMMO_COUNT] = {
 #define MSL_TURN_ENEMY   1.30f     /* 敌人导弹拐得慢，能躲、能绕建筑甩掉 */
 #define MSL_THRUST_PLAYER 150.0f
 #define MSL_THRUST_ENEMY   90.0f
+
+/* 两辆导弹车（CM25 / ATGM）共用制导导弹逻辑 */
+static int is_missile_spec(int spec)
+{
+    return spec == CM25_SPEC || spec == ATGM_SPEC;
+}
 
 /* ---- 6 架可操控的二战飞机（约 1940 年代） ---- */
 typedef struct {
@@ -2478,10 +2621,26 @@ static float   g_pNoticeT[MAX_PLAYERS];
 static unsigned g_pNoticeCol[MAX_PLAYERS];
 /* ---- 4.5：弹种 / AI 队友 / 慢节奏刷新 ---- */
 static int     g_pAmmo[MAX_PLAYERS];         /* 每个玩家当前弹种：AMMO_AP / HEAT / HE */
+#define PLAYER_RESPAWN_TIME 8.0f             /* 复活规则：玩家阵亡后几秒重生 */
+static float   g_pDeadT[MAX_PLAYERS];        /* 玩家阵亡倒计时（>0 = 等着重生） */
+static int     g_pSpecSel[MAX_PLAYERS];      /* 重生沿用的出战载具序号 */
 static Entity *g_allies[MAX_ALLIES];         /* AI 队友指针（死了对应 active=0） */
 static int     g_allyEnabled = 1;            /* 1 = 坦克对局自动带 2 个 AI 队友（自检旧用例里临时关掉） */
 static float   g_allyDeadT[MAX_ALLIES];      /* 每个队友格子各自的阵亡重生倒计时（互不影响） */
 static float   g_enemySpawnT;                /* 慢节奏：敌车被击毁后隔几秒才补刷下一辆 */
+
+/* ---- 4.9 匹配模式状态 ---- */
+static int     g_matchActive = 0;     /* 当前对局是不是匹配模式 */
+static int     g_matchTeam = 3;       /* 每队人数：3（3v3）或 5（5v5） */
+static int     g_matchRule = MATCH_RULE_RESPAWN;  /* 0 歼灭 / 1 复活 */
+static int     g_matchMapSel = 0;     /* 进图前选定的地图 */
+static int     g_matchVehSel = 1;     /* 开战前选定的出战载具 */
+static int     g_matchAllyCount = 2;  /* 本局 AI 队友数量（= 队伍人数 - 1） */
+static float   g_matchQueueT = 0.0f;  /* 排队倒计时（剩余秒） */
+static int     g_matchQueued = 0;     /* 是否正在排队 */
+static float   g_matchFillT = 0.0f;    /* 本地模拟匹配：填 AI 的计时 */
+static int     g_matchRow = 0;        /* 匹配界面当前选中的行（地图/战车/规则/队伍） */
+
 static int     g_state;          /* 0=游戏中 1=结束 */
 static float   g_aim;
 static float   g_flash;
@@ -3029,7 +3188,7 @@ static void upd_player(Entity *e, float dt)
                 b->team = 0;
                 b->damage = ps->damage;
                 b->color = COLOR_BULLET;
-                if (e->spec == CM25_SPEC) {
+                if (is_missile_spec(e->spec)) {
                     /* 陶式导弹：慢、可制导、命中大爆炸 + 溅射，威力巨大 */
                     b->r = 7.0f;
                     b->life = 6.5f;
@@ -3065,14 +3224,14 @@ static void upd_player(Entity *e, float dt)
             e->muzzle = 0.07f;
             {
                 float ma = 1.0f;
-                if (e->spec == CM25_SPEC) ma = 1.6f;
+                if (is_missile_spec(e->spec)) ma = 1.6f;
                 muzzle_fx(e->x + cosf(e->aim) * (e->r + 18.0f),
                           e->y + sinf(e->aim) * (e->r + 18.0f),
                           e->aim, g_shape[e->spec].barW * 0.16f * ma);
             }
             /* 4.4 后坐力：开炮把车往后推一点（炮越大推得越远；CM25 导弹发射反冲最大） */
             {
-                float recoil = ps->damage * (e->spec == CM25_SPEC ? 0.55f : 0.45f);
+                float recoil = ps->damage * (is_missile_spec(e->spec) ? 0.55f : 0.45f);
                 e->vx -= cosf(e->aim) * recoil;
                 e->vy -= sinf(e->aim) * recoil;
             }
@@ -3112,7 +3271,9 @@ static Entity *nearest_player(float x, float y)
 
 static void player_die(Entity *p)
 {
-    int pid;
+    int pid, k;
+    int respawnRule = (g_matchActive && g_matchRule == MATCH_RULE_RESPAWN);
+    int otherAlive = 0, pending = 0;
     if (!p || !p->active) return;
     pid = (p->pid >= 0 && p->pid < MAX_PLAYERS) ? p->pid : 0;
     g_pHp[pid] = 0;
@@ -3125,8 +3286,18 @@ static void player_die(Entity *p)
     if (g_supPlane && g_supPlane->active) { g_supPlane->active = 0; g_entCount--; }
     g_supPlane = NULL;
     g_airSupport = 0;
-    /* 双人模式：一个倒下另一个还能接着打，两个都倒下才 GAME OVER */
-    if (!any_player_alive()) match_end();
+    g_pSpecSel[pid] = p->spec;
+    g_pDeadT[pid] = respawnRule ? PLAYER_RESPAWN_TIME : 0.0f;
+    for (k = 0; k < MAX_PLAYERS; k++) {
+        if (g_pDeadT[k] > 0.0f) pending = 1;
+        if (k != pid && g_players[k] && g_players[k]->active) otherAlive = 1;
+    }
+    /* 还有活人或还有人在等重生 -> 接着打；全灭才结算 */
+    if (respawnRule) {
+        if (!otherAlive && !pending) match_end();
+    } else {
+        if (!any_player_alive()) match_end();
+    }
 }
 
 static void damage_player(Entity *p, float dmg, float hx, float hy)
@@ -3679,7 +3850,7 @@ static void upd_tank(Entity *e, float dt)
                 b->team = 1;
                 b->damage = sp->damage;
                 b->color = RGB32(255, 122, 96);
-                if (e->spec == CM25_SPEC) {
+                if (is_missile_spec(e->spec)) {
                     b->r = 7.0f; b->life = 6.5f; b->heavy = 1;
                     b->missile = 1; b->turnRate = MSL_TURN_ENEMY;
                     b->thrust = MSL_THRUST_ENEMY; b->maxSpeed = sp->bulletSpeed * 1.40f;
@@ -3906,7 +4077,7 @@ static void spawn_enemy(void)
 
 /* ---------- 9.5b 4.5：AI 队友 ---------- */
 
-static const int g_allySpecs[MAX_ALLIES] = { 1, 4 };   /* 1 号队友开中型，2 号队友开步战车 */
+static const int g_allySpecs[MAX_ALLIES] = { 1, 4, 2, 8, 10 };   /* 中/步战/重/T-34/59，按队友顺位轮换 */
 
 static Entity *spawn_ally(int idx)
 {
@@ -3977,6 +4148,7 @@ static void reset_game(void)
     g_shopDelay = -1.0f;
     g_garMsg[0] = '\0';
     g_levelIdx = (g_levelIdx < 0 || g_levelIdx >= LEVEL_COUNT) ? 0 : g_levelIdx;
+    if (g_matchActive) g_levelIdx = g_matchMapSel;   /* 匹配模式：进图前选定的地图 */
     level_select(g_levelIdx);
     g_rng = 20260101u + (unsigned)g_levelIdx * 7919u;
 
@@ -3994,6 +4166,7 @@ static void reset_game(void)
     g_shake = 0.0f;
     g_shakeX = g_shakeY = 0.0f;
     g_enemyMax = MAX_ENEMIES;        /* 场上最多 2 辆，打死一辆才补一辆 */
+    if (g_matchActive) g_enemyMax = g_matchTeam;   /* 匹配：3v3 / 5v5 同人数对面 */
     g_spawnSeq = 0;
     g_enemySpawnT = 0.0f;
     memset(g_allyDeadT, 0, sizeof(g_allyDeadT));
@@ -4041,10 +4214,15 @@ static void reset_game(void)
     if (g_numPlayers > MAX_PLAYERS) g_numPlayers = MAX_PLAYERS;
     pSpec[0] = PLAYER_SPEC;
     pSpec[1] = IFV_SPEC;
+    if (g_matchActive && g_matchVehSel >= 0 && g_matchVehSel < VEHICLE_COUNT && veh_owned(g_matchVehSel))
+        pSpec[0] = g_matchVehSel;   /* 匹配模式：开战前选好的出战载具 */
     px[0] = g_level->spawnX;
     py[0] = g_level->spawnY;
     px[1] = g_level->spawnX + 46.0f;
     py[1] = g_level->spawnY + 40.0f;
+    g_pDeadT[0] = g_pDeadT[1] = 0.0f;
+    g_pSpecSel[0] = pSpec[0];
+    g_pSpecSel[1] = pSpec[1];
 
     for (i = 0; i < g_numPlayers; i++) {
         Entity *p;
@@ -4080,9 +4258,12 @@ static void reset_game(void)
     total = g_enemyMax;
     for (i = 0; i < total; i++) spawn_enemy();
 
-    /* 4.5：开局带 MAX_ALLIES 个 AI 队友（蓝色涂装，跟着一起打敌人） */
-    if (g_allyEnabled) {
-        for (i = 0; i < MAX_ALLIES; i++) spawn_ally(i);
+    /* 4.5：开局带 AI 队友（蓝色涂装，跟着一起打敌人）；匹配模式按队伍人数带 */
+    {
+        int allyN = g_matchActive ? g_matchAllyCount : MAX_ALLIES;
+        if (g_allyEnabled) {
+            for (i = 0; i < allyN && i < MAX_ALLIES; i++) spawn_ally(i);
+        }
     }
 
     /* 陆战固定 2 架敌方巡逻机在天上绕圈（很少下来攻击；玩家叫支援机时会来拦截） */
@@ -4131,14 +4312,50 @@ static void player_switch_vehicle(int spec)
     player_switch_vehicle_pid(0, spec);
 }
 
-/* 4.8：11 种载具的换车键位 —— 1..9 对应前 9 种，0 = 虎式，减号(-) = 59 式。
+/* 复活规则：倒计时到点后把玩家在出生点重新放出来，沿用死前选好的载具 */
+static void player_respawn(int pid)
+{
+    Entity *p;
+    int spec = g_pSpecSel[pid];
+    int mhp;
+    if (pid < 0 || pid >= MAX_PLAYERS) return;
+    if (spec < 0 || spec >= VEHICLE_COUNT) spec = PLAYER_SPEC;
+    mhp = (int)g_playerSpecs[spec].hp;
+    p = spawn(T_PLAYER);
+    if (!p) return;
+    p->pid = pid;
+    p->x = g_level->spawnX + (pid ? 46.0f : 0.0f);
+    p->y = g_level->spawnY + (pid ? 40.0f : 0.0f);
+    p->spec = spec;
+    p->r = g_specs[spec].radius;
+    g_pMaxHp[pid] = mhp;
+    g_pHp[pid] = mhp;
+    p->maxHp = mhp;
+    p->hp = mhp;
+    p->heading = 0.0f;
+    p->aim = 0.0f;
+    p->color = (pid == 0) ? COLOR_PLAYER : COLOR_PLAYER2;
+    p->update = upd_player;
+    modules_init(p, (float)mhp);
+    resolve_walls(p);
+    g_players[pid] = p;
+    if (pid == 0) g_player = p;
+}
+
+/* 4.9：16 种载具的换车键位 —— 1..9 对应前 9 种，0 = 虎式，- = 59 式，
+ *      = = 突击炮，[ = 豹式，] = 坦歼，\ = ATGM 导弹车，, = BT-7。
  *      返回这一帧被按下的载具序号，没按返回 -1。（车库、战场、联机共用） */
 static int vehicle_key_spec(void)
 {
     int k;
     for (k = 0; k < 9; k++) if (key_pressed('1' + k)) return k;
-    if (key_pressed('0'))          return 9;
-    if (key_pressed(VK_OEM_MINUS)) return 10;
+    if (key_pressed('0'))           return 9;
+    if (key_pressed(VK_OEM_MINUS))  return 10;
+    if (key_pressed(VK_OEM_PLUS))   return 11;
+    if (key_pressed(VK_OEM_4))       return 12;
+    if (key_pressed(VK_OEM_6))       return 13;
+    if (key_pressed(VK_OEM_5))       return 14;
+    if (key_pressed(VK_OEM_COMMA))   return 15;
     return -1;
 }
 
@@ -4980,7 +5197,9 @@ static void update_all(float dt)
         /* 4.5 慢节奏：打死一辆敌车后，要等 ENEMY_RESPAWN_DELAY 秒才补刷下一辆（倒计时在击毁时开始） */
         /* 4.8：闯关关卡已经打够目标（或已经过关 / 失败）就不再补怪，让玩家清场 */
         if (g_enemySpawnT > 0.0f) g_enemySpawnT -= dt;
+        /* 歼灭规则：打死不补；复活规则：按慢节奏延迟补刷；闯关关卡不补怪 */
         if (g_camp && g_campStage != 0) { /* 不刷新敌人 */ }
+        else if (g_matchActive && g_matchRule == MATCH_RULE_ANNIHIL) { /* 歼灭：不重生 */ }
         else if (alive < g_enemyMax && g_enemySpawnT <= 0.0f) {
             spawn_enemy();
             g_enemySpawnT = ENEMY_RESPAWN_DELAY;
@@ -4991,10 +5210,21 @@ static void update_all(float dt)
             if (g_allyDeadT[j] < 0.0f) g_allyDeadT[j] = 0.0f;
         }
         if (g_allyEnabled) {
+            int noRespawn = (g_matchActive && g_matchRule == MATCH_RULE_ANNIHIL);  /* 歼灭：队友也不重生 */
             for (j = 0; j < MAX_ALLIES; j++) {
                 Entity *a = g_allies[j];
                 if (!a || !a->active) {
-                    if (g_allyDeadT[j] <= 0.0f) spawn_ally(j);
+                    if (!noRespawn && g_allyDeadT[j] <= 0.0f) spawn_ally(j);
+                }
+            }
+        }
+        /* 玩家阵亡倒计时：复活规则到点重生，载具沿用死前选好的那辆 */
+        for (j = 0; j < MAX_PLAYERS; j++) {
+            if (g_pDeadT[j] > 0.0f) {
+                g_pDeadT[j] -= dt;
+                if (g_pDeadT[j] <= 0.0f) {
+                    g_pDeadT[j] = 0.0f;
+                    player_respawn(j);
                 }
             }
         }
@@ -5813,6 +6043,23 @@ static void net_join_update(float dt)
             g_netAutoJoin = 0;
             g_netJoinEnter = 1;
         }
+        if (g_frCount > 0) {
+            if (key_pressed(VK_UP)) {
+                g_frSel = (g_frSel - 1 + g_frCount) % g_frCount;
+                snprintf(g_netJoinMsg, sizeof(g_netJoinMsg), "选中好友：%s（%s）",
+                         g_frName[g_frSel], g_frIp[g_frSel]);
+            } else if (key_pressed(VK_DOWN)) {
+                g_frSel = (g_frSel + 1) % g_frCount;
+                snprintf(g_netJoinMsg, sizeof(g_netJoinMsg), "选中好友：%s（%s）",
+                         g_frName[g_frSel], g_frIp[g_frSel]);
+            }
+        }
+        if (key_pressed('F')) {
+            if (friends_add(g_netIpBuf))
+                snprintf(g_netJoinMsg, sizeof(g_netJoinMsg), "已把 %s 存为好友", g_netIpBuf);
+            else
+                snprintf(g_netJoinMsg, sizeof(g_netJoinMsg), "这个 IP 已在好友列表或列表已满");
+        }
         if (key_pressed(VK_TAB) && g_netDiscOk) {
             snprintf(g_netIpBuf, sizeof(g_netIpBuf), "%s", g_netDiscIp);
             g_netIpLen = (int)strlen(g_netIpBuf);
@@ -5820,7 +6067,12 @@ static void net_join_update(float dt)
         }
         if (g_netJoinEnter || key_pressed(VK_RETURN)) {
             g_netJoinEnter = 0;
-            if (g_netSock == INVALID_SOCKET) {
+            if (g_frCount > 0 && strcmp(g_netIpBuf, g_frIp[g_frSel]) != 0) {
+                /* 选中了好友但输入框还没换成他的 IP：先填，不连，再按一次回车才连接 */
+                snprintf(g_netIpBuf, sizeof(g_netIpBuf), "%s", g_frIp[g_frSel]);
+                g_netIpLen = (int)strlen(g_netIpBuf);
+                snprintf(g_netJoinMsg, sizeof(g_netJoinMsg), "已填入好友 %s 的 IP，再回车连接", g_frName[g_frSel]);
+            } else if (g_netSock == INVALID_SOCKET) {
                 snprintf(g_netJoinMsg, sizeof(g_netJoinMsg), "网络不可用，无法连接");
             } else if (!net_parse_ip(g_netIpBuf, &g_netJoinTarget, NET_PORT)) {
                 snprintf(g_netJoinMsg, sizeof(g_netJoinMsg), "IP 格式不对，应该像 192.168.1.5（或 1.2.3.4:47615）");
@@ -6313,8 +6565,8 @@ static void draw_tank_body(const Entity *e, const TankShape *sh, unsigned body, 
     }
 
     /* --- 车体：按车型区分轮廓 --- */
-    if (sp == 6) {
-        /* CM25 / M113：方盒子车体，车头一块大斜装甲 */
+    if (is_missile_spec(sp)) {
+        /* 导弹车 / M113：方盒子车体，车头一块大斜装甲 */
         lx[0] = hl * 0.72f; ly[0] = -hw * 0.92f;
         lx[1] = hl * 1.00f; ly[1] = -hw * 0.55f;
         lx[2] = hl * 1.00f; ly[2] =  hw * 0.55f;
@@ -6558,8 +6810,8 @@ static void draw_tank_body(const Entity *e, const TankShape *sh, unsigned body, 
             tank_pt(e, e->heading, -hl * 0.36f, (float)b * hw * 0.28f, &x1, &y1);
             line((int)x0, (int)y0, (int)x1, (int)y1, RGB32(80, 96, 70));
         }
-    } else if (sp == 6) {
-        /* CM25：车头防浪板 + 尾部载员舱跳板轮廓 + 侧面浮筒线 */
+    } else if (is_missile_spec(sp)) {
+        /* 导弹车：车头防浪板 + 尾部载员舱跳板轮廓 + 侧面浮筒线 */
         float x0, y0, x1, y1;
         tank_pt(e, e->heading, hl * 0.88f, -hw * 0.52f, &x0, &y0);
         tank_pt(e, e->heading, hl * 1.04f,  0.0f, &x1, &y1);
@@ -6667,7 +6919,7 @@ static void draw_tank_body(const Entity *e, const TankShape *sh, unsigned body, 
 
         if (sp == 0) rr = r * 0.92f;
         if (sp == 2) rr = r * 1.04f;
-        if (sp == 5 || sp == 6) rr = r * 0.96f;
+        if (sp == 5 || is_missile_spec(sp)) rr = r * 0.96f;
 
         /* 炮塔座圈 */
         fill_ellipse(tx, ty, rr * 1.16f, rr * 1.16f, shade(dark, 0.76f));
@@ -6684,13 +6936,13 @@ static void draw_tank_body(const Entity *e, const TankShape *sh, unsigned body, 
 
         /* 车长塔 + 舱盖（各车型位置略不同） */
         {
-            float cx = tx - ca * rr * 0.22f - sa * rr * ((sp == 3 || sp == 6) ? 0.50f : 0.38f);
-            float cy = ty - sa * rr * 0.22f + ca * rr * ((sp == 3 || sp == 6) ? 0.50f : 0.38f);
+            float cx = tx - ca * rr * 0.22f - sa * rr * ((sp == 3 || is_missile_spec(sp)) ? 0.50f : 0.38f);
+            float cy = ty - sa * rr * 0.22f + ca * rr * ((sp == 3 || is_missile_spec(sp)) ? 0.50f : 0.38f);
             fill_ellipse(cx, cy, rr * 0.32f, rr * 0.32f, lo);
             fill_ellipse(cx, cy, rr * 0.16f, rr * 0.16f, shade(body, 1.14f * tint));
         }
         /* 装填手舱盖（重型/狙击/CM25 有） */
-        if (sp == 2 || sp == 3 || sp == 6) {
+        if (sp == 2 || sp == 3 || is_missile_spec(sp)) {
             float cx = tx - ca * rr * 0.28f + sa * rr * 0.42f;
             float cy = ty - sa * rr * 0.28f - ca * rr * 0.42f;
             fill_ellipse(cx, cy, rr * 0.26f, rr * 0.26f, lo);
@@ -6809,8 +7061,8 @@ static void draw_tank_body(const Entity *e, const TankShape *sh, unsigned body, 
                     fill_ellipse(ex, ey, 1.9f, 1.9f, RGB32(216, 70, 56));
                 }
             }
-        } else if (sp == 6) {
-            /* CM25：车顶小指挥塔 + 双联陶式导弹方盒发射器（红色弹头） */
+        } else if (is_missile_spec(sp)) {
+            /* 导弹车：车顶小指挥塔 + 双联导弹方盒发射器（红色弹头） */
             float bx = tx - ca * rr * 0.16f;
             float by = ty - sa * rr * 0.16f;
             float ex = bx + ca * (sh->barrel * 0.86f);
@@ -7663,6 +7915,11 @@ static void draw_hud(void)
     sprintf(buf, "%d/%d", g_pHp[0], g_pMaxHp[0]);
     draw_text(292, 18, buf, COLOR_TEXT, 0);
 
+    if (g_pDeadT[0] > 0.0f) {
+        sprintf(buf, "重生中 %.1f 秒（出战载具保留）", g_pDeadT[0]);
+        draw_text(20, 62, buf, RGB32(255, 232, 130), 0);
+    }
+
     sprintf(buf, "SCORE %d", g_score);
     draw_text(392, 18, buf, COLOR_TEXT, 0);
 
@@ -8030,8 +8287,8 @@ static void camp_tick(float dt)
 /* ---------- 4.8 选关界面（g_menu == MENU_CAMP） ---------- */
 #define CS_BX    150
 #define CS_BW    820
-#define CS_Y0    176
-#define CS_STEP  50
+#define CS_Y0    172
+#define CS_STEP  52
 
 static void render_camp_select(void)
 {
@@ -8168,6 +8425,122 @@ static void menu_button(int x, int y, int w, int h, int sel, const wchar_t *labe
     draw_text_w(x + 34, y + (h - 24) / 2, label, sel ? RGB32(255, 255, 255) : COLOR_TEXT, 0);
 }
 
+/* ---------------- 4.9 匹配模式：战前选择 + 排队 ---------------- */
+
+/* 出战车在已拥有的载具里前后循环 */
+static void match_cycle_vehicle(int dir)
+{
+    int n = VEHICLE_COUNT, k;
+    for (k = 0; k < n; k++) {
+        g_matchVehSel = (g_matchVehSel + dir + n) % n;
+        if (veh_owned(g_matchVehSel)) return;
+    }
+}
+
+/* 开局：fallback=1 表示排队超时回落单机；否则按匹配规则抽队伍和规则 */
+static void match_start_battle(int fallback)
+{
+    g_camp = 0; g_campStage = 0; g_campBanner = 0.0f;
+    g_campLvIdx = 0; g_campKills = 0;
+    g_matchActive = !fallback;
+    g_gameMode = GM_TANK;
+    g_numPlayers = 1;
+    g_allyEnabled = 1;
+    if (!fallback) {
+        g_matchTeam = (rand() % 2) ? 3 : 5;          /* 随机 3v3 / 5v5 */
+        g_matchRule = rand() % 2;                     /* 随机 歼灭 / 复活 */
+        g_matchAllyCount = g_matchTeam - 1;
+    }
+    reset_game();
+}
+
+static void match_queue_update(float dt)
+{
+    if (!g_matchQueued) return;
+    g_matchQueueT -= dt;
+    g_matchFillT += dt;
+    if (g_matchFillT >= MATCH_FAKE_SEC) { match_start_battle(0); return; }
+    if (g_matchQueueT <= 0.0f) match_start_battle(1);   /* 超过 180 秒 -> 自动进单机 */
+}
+
+static void render_match(void)
+{
+    int k;
+    static const wchar_t *rowLabel[4] = { L"地图", L"出战载具", L"战斗规则", L"队伍规模" };
+
+    menu_backdrop();
+    rect_outline(140, 60, WIN_W - 280, WIN_H - 104, RGB32(80, 220, 200));
+    rect_outline(146, 66, WIN_W - 292, WIN_H - 116, RGB32(40, 92, 92));
+
+    draw_text_w_c(WIN_W / 2, 92, L"匹配模式  MATCHMAKING", RGB32(235, 244, 255), 1);
+    draw_text_c(WIN_W / 2, 132, "3v3 / 5v5  RANDOM  -  ANNIHILATION / RESPAWN  -  QUEUE TIMEOUT 180s -> SINGLE", COLOR_ACCENT, 0);
+
+    for (k = 0; k < 4; k++) {
+        int ry = 190 + k * 62;
+        int sel = (g_matchRow == k);
+        unsigned edge = sel ? RGB32(110, 240, 215) : RGB32(70, 82, 100);
+        unsigned bgc  = sel ? RGB32(26, 62, 70) : RGB32(20, 26, 36);
+        fill_rect(MENU_BX, ry, MENU_BW, 50, bgc);
+        rect_outline(MENU_BX, ry, MENU_BW, 50, edge);
+        draw_text_w(MENU_BX + 24, ry + 14, rowLabel[k], sel ? RGB32(255, 255, 255) : COLOR_TEXT, 0);
+
+        if (k == 0) {
+            draw_text(MENU_BX + 250, ry + 14, g_levels[g_matchMapSel].name, COLOR_TEXT, 0);
+        } else if (k == 1) {
+            char vbuf[80];
+            snprintf(vbuf, sizeof(vbuf), "%s  %s", g_econ[g_matchVehSel].cn, g_specs[g_matchVehSel].name);
+            draw_utf8_w(MENU_BX + 250, ry + 14, vbuf, COLOR_TEXT, 0);
+        } else if (k == 2) {
+            draw_text_w(MENU_BX + 250, ry + 14, L"随机：歼灭 / 复活", RGB32(190, 204, 222), 0);
+        } else {
+            draw_text_w(MENU_BX + 250, ry + 14, L"随机：3v3 / 5v5", RGB32(190, 204, 222), 0);
+        }
+    }
+
+    if (g_matchQueued) {
+        int remain = (int)ceilf(g_matchQueueT);
+        draw_text_w_c(WIN_W / 2, 470, L"正在寻找对局…", RGB32(150, 235, 255), 1);
+        {
+            char qb[64];
+            snprintf(qb, sizeof(qb), "排队剩余 %d 秒（超时自动进单机）", remain);
+            draw_text_c(WIN_W / 2, 500, qb, RGB32(190, 204, 222), -1);
+        }
+        draw_text_w_c(WIN_W / 2, 560, L"无真人匹配服务器，本局由 AI 填满队友和对手", RGB32(120, 150, 150), -1);
+    } else {
+        draw_text_w_c(WIN_W / 2, 470, L"ENTER 开始匹配", RGB32(110, 240, 215), 1);
+    }
+    draw_text_w_c(WIN_W / 2, 610, L"W / S 选择行    A / D 切换    ENTER 匹配    ESC 返回", COLOR_DIM, -1);
+    hud_res_notice();
+}
+
+static void handle_match_input(void)
+{
+    int maxRow = 4;
+    if (key_pressed('W') || key_pressed(VK_UP))   g_matchRow = (g_matchRow + maxRow - 1) % maxRow;
+    if (key_pressed('S') || key_pressed(VK_DOWN)) g_matchRow = (g_matchRow + 1) % maxRow;
+
+    if (!g_matchQueued) {
+        if (key_pressed('A') || key_pressed(VK_LEFT)) {
+            if (g_matchRow == 0) g_matchMapSel = (g_matchMapSel + LEVEL_COUNT - 1) % LEVEL_COUNT;
+            else if (g_matchRow == 1) match_cycle_vehicle(-1);
+        }
+        if (key_pressed('D') || key_pressed(VK_RIGHT)) {
+            if (g_matchRow == 0) g_matchMapSel = (g_matchMapSel + 1) % LEVEL_COUNT;
+            else if (g_matchRow == 1) match_cycle_vehicle(1);
+        }
+        if (key_pressed(VK_RETURN) || key_pressed(VK_SPACE)) {
+            g_matchQueued = 1;
+            g_matchQueueT = MATCH_QUEUE_SEC;
+            g_matchFillT = 0.0f;
+        }
+    }
+    if (key_pressed(VK_ESCAPE)) {
+        g_matchQueued = 0;
+        g_menu = 1;
+        g_menuSel = 6;
+    }
+}
+
 /* 主界面：中文标题 + 4 个大按钮（单机 / 双人 / 空战 / 在线联机） */
 static void render_menu(void)
 {
@@ -8177,12 +8550,12 @@ static void render_menu(void)
     menu_backdrop();
 
     /* 装饰框 */
-    rect_outline(140, 60, WIN_W - 280, WIN_H - 122, RGB32(80, 220, 200));
-    rect_outline(146, 66, WIN_W - 292, WIN_H - 134, RGB32(40, 92, 92));
+    rect_outline(140, 60, WIN_W - 280, WIN_H - 104, RGB32(80, 220, 200));
+    rect_outline(146, 66, WIN_W - 292, WIN_H - 116, RGB32(40, 92, 92));
 
     /* 标题（中文走宽字符字体，不然 UTF-8 会乱码） */
     draw_text_w_c(WIN_W / 2, 92, L"嗯...我也不知道起什么名字好", RGB32(235, 244, 255), 1);
-    draw_text_c(WIN_W / 2, 148, "MiniEngine 4.8  -  CAMPAIGN (8 STAGES) + 11 VEHICLES + HD FULLSCREEN (F10/F11)", COLOR_ACCENT, 0);
+    draw_text_c(WIN_W / 2, 144, "MiniEngine 4.8  -  CAMPAIGN (8 STAGES) + 11 VEHICLES + HD FULLSCREEN (F10/F11)", COLOR_ACCENT, 0);
 
     /* 六个选项按钮：单机 / 双人 / 空战 / 在线联机 / 闯关 / 车库 */
     for (k = 0; k < MENU_ITEM_COUNT; k++) {
@@ -8192,7 +8565,8 @@ static void render_menu(void)
                               : (k == 2 ? L"空战模式    AIR COMBAT (6 WWII planes)"
                               : (k == 3 ? L"在线联机    ONLINE CO-OP (2 PCs, HOST / JOIN)"
                               : (k == 4 ? L"闯关模式    CAMPAIGN  -  8 STAGES"
-                                        : L"车库商店    GARAGE  -  BUY TANKS WITH CASH"))));
+                              : (k == 5 ? L"车库商店    GARAGE  -  BUY TANKS WITH CASH"
+                                        : L"匹配模式    MATCHMAKING  3v3 / 5v5")))));
         menu_button(MENU_BX, by, MENU_BW, MENU_BH, g_menuSel == k, label, pul);
     }
 
@@ -8204,8 +8578,9 @@ static void render_menu(void)
         else if (g_menuSel == 2) cur = L"空战模式：6 架 1940 年代战机狗斗，按 1-6 换飞机，地上还有敌方防空车打你。";
         else if (g_menuSel == 3) cur = L"在线联机：两台电脑联机合作打 AI——一方创建房间当房主(P1)，另一方输入房主 IP 加入(P2)。";
         else if (g_menuSel == 4) cur = L"闯关模式：8 关一路打上去，每关要击毁规定数量的目标；过关发奖金并解锁下一关，进度自动存档。";
-        else                     cur = L"车库商店：击毁敌人立刻进账，一局结束还发工资；钱可以买重型 / BMPT / CM25 / T-34 / 虎式 / 59 式。";
-        draw_text_w_c(WIN_W / 2, 552, cur, RGB32(190, 204, 222), -1);
+        else if (g_menuSel == 5) cur = L"车库商店：击毁敌人立刻进账，一局结束还发工资；钱可以买重型 / BMPT / CM25 / T-34 / 虎式 / 59 式。";
+        else                     cur = L"匹配模式：进图前选地图和出战车，随机排 3v3 或 5v5，分歼灭（死不重生）和复活；排队 180 秒没匹配上自动进单机。";
+        draw_text_w_c(WIN_W / 2, 566, cur, RGB32(190, 204, 222), -1);
     }
 
     /* 资金 + 已解锁数量（4.7 经济系统） */
@@ -8215,11 +8590,11 @@ static void render_menu(void)
         for (i = 0; i < VEHICLE_COUNT; i++) if (veh_owned(i)) owned++;
         snprintf(funds, sizeof(funds), "FUNDS $%d   VEHICLES %d / %d   CAMPAIGN %d / %d CLEARED",
                  g_money, owned, VEHICLE_COUNT, camp_cleared_count(), CAMP_STAGES);
-        draw_text_c(WIN_W / 2, 578, funds, RGB32(255, 220, 110), -1);
+        draw_text_c(WIN_W / 2, 590, funds, RGB32(255, 220, 110), -1);
     }
 
-    draw_text_w_c(WIN_W / 2, 602, L"W / S 或 ↑ / ↓ 选择      ENTER 或 鼠标左键 开始      1-6 直选      ESC 退出", COLOR_DIM, -1);
-    draw_text_w_c(WIN_W / 2, 624, L"游戏中：M 主界面  B 车库  F11 全屏  F10 高清倍率；换车键 1-9 / 0(虎式) / -(59式)", RGB32(120, 150, 150), -1);
+    draw_text_w_c(WIN_W / 2, 610, L"W / S 或 ↑ / ↓ 选择      ENTER 或 鼠标左键 开始      1-7 直选      ESC 退出", COLOR_DIM, -1);
+    draw_text_w_c(WIN_W / 2, 628, L"游戏中：M 主界面  B 车库  F11 全屏  F10 高清倍率；换车键 1-9 / 0(虎式) / -(59式)", RGB32(120, 150, 150), -1);
     hud_res_notice();
 }
 
@@ -8392,9 +8767,22 @@ static void render_join_screen(void)
         draw_text_w_c(WIN_W / 2, 430, L"输入房主 IP 后按 ENTER 连接", RGB32(190, 204, 222), 0);
     }
 
-    draw_text_w_c(WIN_W / 2, 560, L"ENTER 连接      TAB 填入发现的房间      ESC 返回", COLOR_DIM, -1);
+    if (g_frCount > 0) {
+        int i;
+        draw_text_w(bx, 456, L"好友列表（↑↓选择，回车填入）：", RGB32(190, 204, 222), -1);
+        for (i = 0; i < g_frCount && i < 5; i++) {
+            int ry = 482 + i * 22;
+            int sel = (i == g_frSel);
+            char row[96];
+            snprintf(row, sizeof(row), "%.31s   %.39s", g_frName[i], g_frIp[i]);
+            if (sel) fill_rect(bx - 4, ry - 5, 468, 22, RGB32(30, 60, 66));
+            draw_utf8_w(bx + 10, ry, row, sel ? RGB32(255, 255, 255) : RGB32(160, 178, 198), 0);
+        }
+    }
+
+    draw_text_w_c(WIN_W / 2, 560, L"ENTER 连接/填好友 IP      ↑↓ 选好友      F 把当前 IP 存为好友      TAB 填入发现的房间      ESC 返回", COLOR_DIM, -1);
     draw_text_w_c(WIN_W / 2, 590, L"你是橙色 P2：WASD 移动 + 鼠标瞄准开火，X 切弹种，1-9/0/- 换车，R 申请重开，M 退出联机", RGB32(150, 170, 190), -1);
-    draw_text_w_c(WIN_W / 2, 616, L"外网联机：房主要把 UDP 47615 端口映射到他的电脑", RGB32(150, 170, 190), -1);
+    draw_text_w_c(WIN_W / 2, 616, L"外网联机：房主要把 UDP 47615 端口映射到他的电脑；好友只存在本机 friends.txt", RGB32(150, 170, 190), -1);
 }
 
 /* =========================== 12. 帧驱动 ================================== */
@@ -8505,17 +8893,17 @@ static void render_shop(void)
     }
 
     /* 提示行 */
-    if (g_garMsg[0]) draw_utf8_w_c(WIN_W / 2, 598, g_garMsg, RGB32(255, 232, 140), -1);
+    if (g_garMsg[0]) draw_utf8_w_c(WIN_W / 2, 594, g_garMsg, RGB32(255, 232, 140), -1);
     else if (g_lastPayout > 0) {
         char pb[64];
         snprintf(pb, sizeof(pb), "上一局结算工资 +$%d（击毁 %d 个目标）", g_lastPayout, g_matchKills);
-        draw_utf8_w_c(WIN_W / 2, 598, pb, RGB32(130, 240, 160), -1);
+        draw_utf8_w_c(WIN_W / 2, 594, pb, RGB32(130, 240, 160), -1);
     } else {
-        draw_text_w_c(WIN_W / 2, 598, L"打一辆敌人立刻进账；一局结束再发一笔工资（出场费 + 每杀追加 + 存活时间）",
+        draw_text_w_c(WIN_W / 2, 594, L"打一辆敌人立刻进账；一局结束再发一笔工资（出场费 + 每杀追加 + 存活时间）",
                       RGB32(170, 190, 210), -1);
     }
-    draw_text_w_c(WIN_W / 2, 618, L"W / S 或 ↑ / ↓ 选择      ← / → 翻页      ENTER 购买      B 关闭车库      M / ESC 回主菜单", COLOR_DIM, -1);
-    draw_text_w_c(WIN_W / 2, 634,
+    draw_text_w_c(WIN_W / 2, 612, L"W / S 或 ↑ / ↓ 选择      ← / → 翻页      ENTER 购买      B 关闭车库      M / ESC 回主菜单", COLOR_DIM, -1);
+    draw_text_w_c(WIN_W / 2, 628,
                   (g_garReturn && g_state == 0)
                       ? L"买好之后按对应数字键（1-9 / 0 / -）直接上车（战场已暂停，B 继续打）"
                       : L"钱不够就多打几局：轻型 / 中型 / 步战车是出厂自带，不用买",
@@ -8610,6 +8998,14 @@ static void start_game_mode(int sel)
         /* 4.7 车库：从主菜单进来，关车库回主菜单 */
         g_garMsg[0] = '\0';
         garage_open(0);
+        return;
+    }
+    if (sel == 6) {
+        /* 4.9 匹配模式：战前选图 / 选车 / 规则 / 队伍，再排队 */
+        g_menu = MENU_MATCH;
+        g_matchQueued = 0;
+        g_matchQueueT = MATCH_QUEUE_SEC;
+        g_matchFillT = 0.0f;
         return;
     }
     /* 从菜单进普通模式：关掉闯关状态，免得关卡参数串味 */
@@ -10198,17 +10594,17 @@ int main(void)
 
             /* 11.2 每一辆坦克炮威力都大幅提高 + 节奏慢很多（速度大降、装填拉长、敌车刷新延迟、队友重生慢） */
             {
-                /* 4.8：数组按 VEHICLE_COUNT=11 补齐（8 T-34/85、9 虎式、10 59 式） */
+                /* 4.9：数组按 VEHICLE_COUNT=16 补齐（11 STUG / 12 LEOPARD / 13 JAGDPZ / 14 ATGM导弹车 / 15 BT-7） */
                 static const float needP[VEHICLE_COUNT] = { 25.0f, 50.0f, 95.0f, 130.0f, 17.0f, 32.0f, 300.0f, 14.0f,
-                                                            60.0f, 115.0f, 75.0f };
+                                                            60.0f, 115.0f, 75.0f, 72.0f, 88.0f, 140.0f,  90.0f, 22.0f };
                 static const float needE[VEHICLE_COUNT] = { 16.0f, 30.0f, 60.0f, 78.0f, 12.0f, 22.0f, 120.0f, 7.5f,
-                                                            30.0f, 65.0f, 45.0f };
+                                                            30.0f, 65.0f, 45.0f, 42.0f, 55.0f, 70.0f,  60.0f, 15.0f };
                 static const float capSpdP[VEHICLE_COUNT] = { 185.0f, 140.0f, 85.0f, 110.0f, 165.0f, 110.0f, 120.0f, 170.0f,
-                                                              150.0f, 80.0f, 125.0f };
+                                                              150.0f, 80.0f, 125.0f, 125.0f, 145.0f, 105.0f, 120.0f, 195.0f };
                 static const float capSpdE[VEHICLE_COUNT] = { 60.0f, 110.0f, 82.0f, 110.0f, 160.0f, 105.0f, 120.0f, 150.0f,
-                                                              115.0f, 75.0f, 100.0f };
+                                                              115.0f, 75.0f, 100.0f,  50.0f,  62.0f,  48.0f, 115.0f,  70.0f };
                 static const float capCdP[VEHICLE_COUNT]  = { 1.00f, 0.85f, 2.00f, 2.90f, 0.35f, 0.38f, 5.00f, 0.25f,
-                                                              1.30f, 2.30f, 1.70f };
+                                                              1.30f, 2.30f, 1.70f, 2.00f, 1.70f, 3.00f, 5.00f, 0.85f };
                 int q, dmgBad = 0, paceBad = 0;
                 for (q = 0; q < VEHICLE_COUNT; q++) {
                     if (g_playerSpecs[q].damage < needP[q] - 0.01f) dmgBad = 1;
@@ -10639,19 +11035,19 @@ int main(void)
                 reset_game();
                 g_menu = 1; g_menuSel = 0;
                 g_mouseX = 8; g_mouseY = 690;   /* 4.7：鼠标挪到按钮外，免得悬停抢走键盘选择 */
+                /* 新顺序：0 单机 1 双人 2 空战 3 在线 4 闯关 5 车库 6 匹配；↑ 向后绕圈 */
                 memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
-                g_key[VK_UP] = 1; g_keyPrev[VK_UP] = 0;
+                g_key[VK_UP] = 1; g_keyPrev[VK_UP] = 0;      /* 0 -> 6 匹配 */
                 handle_menu_input();
-                printf("12.1 主菜单 %d 项：按↑ 从 0 → 选中=%d (应 = %d 车库)\n",
-                       MENU_ITEM_COUNT, g_menuSel, MENU_ITEM_COUNT - 1);
-                if (g_menuSel != MENU_ITEM_COUNT - 1) ok = 0;
+                if (g_menuSel != 6) { printf("12.1 [FAIL] ↑ 没绕到匹配项（选中=%d 应=6）\n", g_menuSel); ok = 0; }
+                memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                g_key[VK_UP] = 1; g_keyPrev[VK_UP] = 0;      /* 6 -> 5 车库 */
+                handle_menu_input();
+                if (g_menuSel != 5) { printf("12.1 [FAIL] ↑ 没到车库项（选中=%d 应=5）\n", g_menuSel); ok = 0; }
                 memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
                 g_key[VK_UP] = 1; g_keyPrev[VK_UP] = 0;      /* 5 -> 4 闯关模式 */
                 handle_menu_input();
-                if (g_menuSel != MENU_ITEM_COUNT - 2) {
-                    printf("12.1 [FAIL] 再按↑ 没到闯关模式（选中=%d 应=%d）\n",
-                           g_menuSel, MENU_ITEM_COUNT - 2); ok = 0;
-                }
+                if (g_menuSel != 4) { printf("12.1 [FAIL] ↑ 没到闯关模式（选中=%d 应=4）\n", g_menuSel); ok = 0; }
                 memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
                 g_key[VK_UP] = 1; g_keyPrev[VK_UP] = 0;      /* 4 -> 3 在线联机 */
                 handle_menu_input();
@@ -10987,11 +11383,7 @@ int main(void)
                 /* 13.6 车库购买：钱不够 / 钱够 */
                 {
                     int before2, n0;
-                    g_menu = 1; g_menuSel = 0; g_state = 1; g_shopDelay = -1.0f;
-                    memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
-                    g_key[VK_UP] = 1; g_keyPrev[VK_UP] = 0;
-                    handle_menu_input();                       /* 0 -> 最后一项（车库） */
-                    if (g_menuSel != MENU_ITEM_COUNT - 1) { printf("13.6 [FAIL] ↑ 没绕到车库项\n"); ok = 0; }
+                    g_menu = 1; g_menuSel = 5; g_state = 1; g_shopDelay = -1.0f;   /* 5 = 车库 */
                     memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
                     g_key[VK_RETURN] = 1; g_keyPrev[VK_RETURN] = 0;
                     handle_menu_input();
@@ -11137,8 +11529,8 @@ int main(void)
 
                 /* 14.1 渲染倍率：1x/2x/3x 后缓冲尺寸与图元落点 */
                 {
-                    int tryS[3] = { 1, 2, 3 };
-                    for (i14 = 0; i14 < 3; i14++) {
+                    int tryS[4] = { 1, 2, 3, 4 };
+                    for (i14 = 0; i14 < 4; i14++) {
                         int s = tryS[i14];
                         if (!render_alloc(s)) { scOk = 0; continue; }
                         clear(RGB32(10, 20, 30));
@@ -11432,8 +11824,8 @@ int main(void)
                         allOff = (g_unlocked == (1u << 0));           /* 关着就不动存档结果 */
                         printf("14.8 全解锁开关：建文件探测=%d(应1) 删掉后=%d(应0) 本机 unlock_all.txt=%d\n",
                                f0, f1, f2);
-                        printf("     开关开 -> 11 辆全部 veh_owned=%s 开关关 -> 解锁位不被改动=%s  %s\n",
-                               ownAll ? "是" : "否", allOff ? "是" : "否",
+                        printf("     开关开 -> %d 辆全部 veh_owned=%s 开关关 -> 解锁位不被改动=%s  %s\n",
+                               VEHICLE_COUNT, ownAll ? "是" : "否", allOff ? "是" : "否",
                                (f0 && !f1 && allOn && ownAll && allOff) ? "[PASS]" : "[FAIL]");
                         if (!f0 || f1 || !allOn || !ownAll || !allOff) campOk = 0;
                         /* 开着开关画一张车库图，界面上能直接看出全解锁 */
@@ -11445,6 +11837,52 @@ int main(void)
                         save_bmp("selftest_garage_unlock.bmp");
                         g_unlockAll = 0; g_garPage = 0;
                         g_unlocked = (1u << VEHICLE_COUNT) - 1u;   /* 收尾用例仍按全解锁 */
+                    }
+                    /* 15.1 本地好友名录：加好友、去重、选中、存档回读 */
+                    {
+                        int fOk = 1;
+                        g_frCount = 0; g_frSel = 0; g_frLoaded = 1;
+                        if (!friends_add("192.168.1.20")) fOk = 0;
+                        if (friends_add("192.168.1.20")) fOk = 0;   /* 重复 IP 应返回 0 */
+                        friends_add("10.0.0.7");
+                        if (g_frCount != 2) fOk = 0;
+                        if (g_frSel != 1) fOk = 0;
+                        friends_save();
+                        g_frLoaded = 0; g_frCount = 0; g_frSel = 0;
+                        friends_load();                              /* 从 friends.txt 回读 */
+                        if (g_frCount != 2) fOk = 0;
+                        if (strcmp(g_frIp[0], "192.168.1.20") != 0) fOk = 0;
+                        DeleteFileA("friends.txt");
+                        printf("15.1 好友名录：条数=%d(应2) 回读选中=%d(应0) 回读 IP=%s  %s\n",
+                               g_frCount, g_frSel, g_frCount > 0 ? g_frIp[0] : "-",
+                               fOk ? "[PASS]" : "[FAIL]");
+                        if (!fOk) ok = 0;
+                    }
+                    /* 15.2 复活规则：玩家阵亡倒计时后重生，出战载具保留 */
+                    {
+                        int rOk = 1, t;
+                        int spec;
+                        g_matchActive = 1;
+                        g_matchRule = MATCH_RULE_RESPAWN;
+                        g_numPlayers = 1; g_levelIdx = 0;
+                        memset(g_key, 0, sizeof(g_key)); memset(g_keyPrev, 0, sizeof(g_keyPrev));
+                        reset_game();
+                        spec = g_player->spec;
+                        g_pHp[0] = 1; g_player->hp = 1;
+                        damage_player(g_player, 999.0f, g_player->x, g_player->y);
+                        if (g_pDeadT[0] <= 0.0f) rOk = 0;                 /* 应进入倒计时 */
+                        if (g_player && g_player->active) rOk = 0;
+                        for (t = 0; t < (int)(PLAYER_RESPAWN_TIME / FIXED_DT) + 2; t++) engine_frame(FIXED_DT);
+                        if (!g_player || !g_player->active) rOk = 0;
+                        else {
+                            if (g_player->spec != spec) rOk = 0;
+                            if (g_pHp[0] <= 0) rOk = 0;
+                        }
+                        printf("15.2 玩家重生：存活=%d 载具=%d(应%d) HP=%d  %s\n",
+                               (g_player && g_player->active), g_player ? g_player->spec : -1, spec,
+                               g_pHp[0], rOk ? "[PASS]" : "[FAIL]");
+                        if (!rOk) ok = 0;
+                        g_matchActive = 0;
                     }
                     DeleteFileA(campPath);
                     if (!campOk) ok = 0;
@@ -11524,6 +11962,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow)
     /* 本机专属：同目录有 unlock_all.txt 就全部载具解锁（GitHub 版本没这个文件） */
     g_unlockAll = unlock_all_file("unlock_all.txt");
     progress_load();             /* 4.7：读回上次的资金和已买载具 */
+    friends_load();              /* 本地好友名录（friends.txt） */
     g_levelIdx = 0;
     g_numPlayers = 1;
     reset_game();
@@ -11555,10 +11994,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow)
                 memcpy(g_scaleText, nb, sizeof(g_scaleText));
             }
         }
-        /* 4.8：F10 切高清渲染倍率：自动 -> 1x -> 2x -> 3x -> 自动 */
+        /* 4.8：F10 切高清渲染倍率：自动 -> 1x -> 2x -> 3x -> 4x -> 自动 */
         if (key_pressed(VK_F10)) {
             int s;
-            g_scaleUser = (g_scaleUser >= 3) ? 0 : g_scaleUser + 1;
+            g_scaleUser = (g_scaleUser >= 4) ? 0 : g_scaleUser + 1;
             s = render_apply();
             snprintf(g_scaleText, sizeof(g_scaleText), "RENDER x%d  (%dx%d)", s, g_fbW, g_fbH);
             g_scaleNotice = 2.2f;
@@ -11604,6 +12043,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow)
                 /* 4.8 闯关选关 */
                 handle_camp_input();
                 render_camp_select();
+            } else if (g_menu == MENU_MATCH) {
+                /* 4.9 匹配模式：战前选择 + 排队 */
+                handle_match_input();
+                match_queue_update(frameDt);
+                if (g_menu == MENU_MATCH) render_match();
             } else {
                 handle_menu_input();
                 render_menu();
